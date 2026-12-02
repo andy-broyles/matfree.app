@@ -109,9 +109,22 @@ const SHORTCUTS = [
   { keys: 'Ctrl+S', desc: 'Share link' },
 ]
 
-function PlaygroundInner() {
+const INITIAL_ITEMS: OutputItem[] = [
+  { type: 'output', text: 'MatFree v0.5.0 \u2014 Free Scientific Computing Environment\n' },
+  { type: 'info', text: 'Ctrl+K: Command palette  |  Tab: Autocomplete  |  help(\'topic\'): Documentation\n\n' },
+]
+
+function QueryCodeLoader({ onLoadCode }: { onLoadCode: (code: string) => void }) {
   const searchParams = useSearchParams()
-  const [items, setItems] = useState<OutputItem[]>([])
+  useEffect(() => {
+    const initialCode = searchParams.get('code')
+    if (initialCode) onLoadCode(initialCode)
+  }, [searchParams, onLoadCode])
+  return null
+}
+
+function PlaygroundInner() {
+  const [items, setItems] = useState<OutputItem[]>(INITIAL_ITEMS)
   const [input, setInput] = useState('')
   const [history, setHistory] = useState<string[]>([])
   const [histIdx, setHistIdx] = useState(-1)
@@ -146,17 +159,22 @@ function PlaygroundInner() {
   const lastRunRef = useRef('')
   const [showExamples, setShowExamples] = useState(false)
 
+  const handleQueryCode = useCallback((initialCode: string) => {
+    setIsEditorMode(true)
+    setEditorCode(initialCode)
+  }, [])
+
   useEffect(() => {
     try { const h = localStorage.getItem('mf_history'); if (h) setHistory(JSON.parse(h)) } catch {}
-    try { const c = localStorage.getItem('mf_editor'); if (c) setEditorCode(c) } catch {}
+    try {
+      const hasUrlCode = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('code')
+      if (!hasUrlCode) {
+        const c = localStorage.getItem('mf_editor')
+        if (c) setEditorCode(c)
+      }
+    } catch {}
     if (window.matchMedia('(max-width: 900px)').matches) setShowVars(false)
-    setItems([
-      { type: 'output', text: 'MatFree v0.5.0 \u2014 Free Scientific Computing Environment\n' },
-      { type: 'info', text: 'Ctrl+K: Command palette  |  Tab: Autocomplete  |  help(\'topic\'): Documentation\n\n' },
-    ])
-    const initialCode = searchParams.get('code')
-    if (initialCode) { setIsEditorMode(true); setEditorCode(initialCode) }
-  }, [searchParams])
+  }, [])
 
   useEffect(() => { try { localStorage.setItem('mf_editor', editorCode) } catch {} }, [editorCode])
   useEffect(() => { if (termRef.current) termRef.current.scrollTop = termRef.current.scrollHeight }, [items])
@@ -336,6 +354,15 @@ function PlaygroundInner() {
 
   return (
     <div className={styles.playground}>
+      <Suspense fallback={null}>
+        <QueryCodeLoader onLoadCode={handleQueryCode} />
+      </Suspense>
+      <h1 className={styles.srOnly}>MatFree Online Matrix Playground, Plotter, and ODE45 REPL</h1>
+      <noscript>
+        <div className={styles.noscriptBanner}>
+          MatFree Playground runs 1-based matrix computations, linear algebra (SVD, eigenvalues, QR, LU, Cholesky, RREF), ODE45 differential equations, FFT signal processing, symbolic calculus, and interactive 2D/3D plots locally in your browser. Enable JavaScript to launch the interactive REPL, or browse the <a href="/functions">200+ built-in functions reference</a>.
+        </div>
+      </noscript>
       <header className={styles.header}>
         <a href="/" className={styles.headerLogo}>
           <span className={styles.logoIcon}>M</span>
@@ -370,6 +397,7 @@ function PlaygroundInner() {
             Export
           </button>
           <a href="/notebook" className={styles.actionBtn} style={{ textDecoration: 'none' }}>Notebook</a>
+          <a href="/functions" className={styles.actionBtn} style={{ textDecoration: 'none' }}>Functions</a>
           <button className={styles.actionBtn} onClick={() => setShowShortcuts(s => !s)}>Keys</button>
           <button className={styles.actionBtn} onClick={() => shareCode(sourceCode())}>
             {shareMsg || 'Share'}
@@ -587,5 +615,5 @@ function checkContinuation(code: string): boolean {
 }
 
 export default function PlaygroundPage() {
-  return (<Suspense fallback={<div style={{ background: '#0a0a0f', height: '100vh' }} />}><PlaygroundInner /></Suspense>)
+  return <PlaygroundInner />
 }

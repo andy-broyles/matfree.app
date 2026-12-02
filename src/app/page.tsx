@@ -1,5 +1,3 @@
-'use client'
-
 import Link from 'next/link'
 import styles from './page.module.css'
 
@@ -21,6 +19,7 @@ export default function Home() {
           </Link>
           <div className={styles.navLinks}>
             <Link href="/notebook">Notebook</Link>
+            <Link href="/functions">Functions</Link>
             <Link href="/compare/matlab">Compare</Link>
             <Link href="/playground" className={styles.navCta}>Open Playground</Link>
           </div>
@@ -36,27 +35,31 @@ export default function Home() {
             <span className={styles.heroAccent}>free and in your browser.</span>
           </h1>
           <p className={styles.heroSub}>
-            A free MATLAB alternative. Symbolic math, interactive plots, audio synthesis, and 200+
-            built-in functions. No installation. No license.
+            Matrix math, symbolic calculus, interactive 2D/3D plots, audio synthesis, and 200+
+            built-in functions with familiar 1-based array syntax. No installation. No license.
           </p>
           <div className={styles.heroCtas}>
             <Link href="/playground" className={styles.ctaPrimary}>Try it now</Link>
-            <Link href="/compare/matlab" className={styles.ctaSecondary}>Compare with MATLAB</Link>
+            <Link href="/compare/matlab" className={styles.ctaSecondary}>How MatFree compares</Link>
           </div>
         </section>
 
         <section className={styles.pitch}>
-          <h2>A free MATLAB alternative</h2>
+          <h2>Zero-install numerical computing</h2>
           <p>
-            MatFree is for MATLAB-style scientific computing without a license or an install.
-            Matrices, plots, ODE45, FFT, and notebooks run in the browser tab.
+            MatFree brings matrix-first scientific computing directly to a browser tab &mdash;
+            matrices, plots, ODE45, FFT, and notebooks with syntax familiar to GNU Octave and MATLAB&reg; users.
           </p>
           <p>
             This site is not the matfree Python package. That project is matrix-free linear
             algebra for JAX, on PyPI and GitHub. MatFree.app is the browser app.
           </p>
           <p>
-            <Link href="/compare/matlab">See how MatFree compares with MATLAB, Octave, and FreeMat</Link>
+            <Link href="/compare/matlab">Compare with MATLAB&reg;</Link>
+            {' · '}
+            <Link href="/compare/octave">Compare with GNU Octave &amp; FreeMat</Link>
+            {' · '}
+            <Link href="/functions">Browse all 200+ built-in functions</Link>
           </p>
         </section>
 
@@ -73,7 +76,7 @@ export default function Home() {
             <li>
               <span className={styles.stepNum}>2</span>
               <span className={styles.stepBody}>
-                <strong>Type your code</strong> — The editor at the top is where you write MatFree code (MATLAB-style syntax). Try <code>x = 1:10; plot(x, x.^2)</code>.
+                <strong>Type your code</strong> — The editor at the top is where you write MatFree scripts using familiar <code>.m</code> matrix syntax. Try <code>x = 1:10; plot(x, x.^2)</code>.
               </span>
             </li>
             <li>
@@ -139,6 +142,7 @@ export default function Home() {
               <Link
                 key={ex.title}
                 href={`/playground?code=${encodeURIComponent(ex.code)}`}
+                rel="nofollow"
                 className={styles.exampleCard}
               >
                 <h4>{ex.title}</h4>
@@ -153,9 +157,14 @@ export default function Home() {
         <nav className={styles.footerNav} aria-label="Footer">
           <Link href="/playground">Playground</Link>
           <Link href="/notebook">Notebook</Link>
-          <Link href="/compare/matlab">Compare with MATLAB</Link>
+          <Link href="/functions">Functions</Link>
+          <Link href="/compare/matlab">MATLAB&reg; Comparison</Link>
+          <Link href="/compare/octave">Octave &amp; FreeMat</Link>
         </nav>
         <p>&copy; {new Date().getFullYear()} MatFree</p>
+        <p className={styles.trademarkNote}>
+          MATLAB and Simulink are registered trademarks of The MathWorks, Inc. MatFree is an independent project and is not affiliated with, endorsed by, or sponsored by The MathWorks, Inc.
+        </p>
       </footer>
     </div>
   )

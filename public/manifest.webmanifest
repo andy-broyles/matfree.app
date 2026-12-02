@@ -1,0 +1,21 @@
+{
+  "name": "MatFree — Matrix & Scientific Computing in Your Browser",
+  "short_name": "MatFree",
+  "description": "Free matrix calculator, ODE45 solver, FFT, symbolic math, 2D/3D plots, and interactive notebooks in your browser.",
+  "start_url": "/playground",
+  "display": "standalone",
+  "background_color": "#0a0a0f",
+  "theme_color": "#0a0a0f",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
