@@ -1,6 +1,6 @@
 // MatFree Engine - Plot Data Types
 
-export type PlotType = 'line' | 'scatter' | 'bar' | 'stem' | 'stairs' | 'area' | 'hist' | 'errorbar' | 'quiver' | 'boxplot'
+export type PlotType = 'line' | 'scatter' | 'bar' | 'stem' | 'stairs' | 'area' | 'hist' | 'errorbar' | 'quiver' | 'boxplot' | 'pie'
 
 export interface PlotSeries {
   type: PlotType
@@ -17,6 +17,18 @@ export interface PlotSeries {
   u?: number[]        // quiver
   v?: number[]        // quiver
   groups?: number[][] // boxplot
+  polar?: boolean     // polar coordinates (x = r*cos(theta), y = r*sin(theta))
+}
+
+export interface SubplotCell {
+  series: PlotSeries[]
+  title?: string
+  xlabel?: string
+  ylabel?: string
+  xScale?: 'linear' | 'log'
+  yScale?: 'linear' | 'log'
+  xRange?: [number, number]
+  yRange?: [number, number]
 }
 
 export interface PlotFigure {
@@ -30,6 +42,11 @@ export interface PlotFigure {
   hold: boolean
   xRange?: [number, number]
   yRange?: [number, number]
+  xScale?: 'linear' | 'log'
+  yScale?: 'linear' | 'log'
+  subplots?: Record<number, SubplotCell>
+  subplotLayout?: [number, number]
+  activeSubplot?: number
   width: number
   height: number
   theme: 'dark' | 'light'

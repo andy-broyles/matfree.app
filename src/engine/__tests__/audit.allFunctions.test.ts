@@ -260,7 +260,8 @@ describe('Linear algebra', () => {
   it('lu/qr/chol reconstruct', () => {
     expectClose(sc('A = [4 3; 6 3]; [L, U] = lu(A); norm(A - L*U)'), 0, 1e-9)
     expectClose(sc('A = [1 2; 3 4]; [Q, R] = qr(A); norm(A - Q*R)'), 0, 1e-9)
-    expectClose(sc("A = [4 2; 2 3]; L = chol(A); norm(A - L*L')"), 0, 1e-9)
+    expectClose(sc("A = [4 2; 2 3]; R = chol(A); norm(A - R'*R)"), 0, 1e-9)
+    expectClose(sc("A = [4 2; 2 3]; L = chol(A, 'lower'); norm(A - L*L')"), 0, 1e-9)
   })
   it('linsolve/pinv', () => {
     expectVec(vec('linsolve([2 0; 0 4], [2; 8])'), [1, 2])

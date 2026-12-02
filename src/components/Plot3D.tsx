@@ -3,13 +3,14 @@
 import { useRef, useEffect, useCallback, useState } from 'react'
 
 export interface Plot3DData {
-  type: 'surf' | 'mesh' | 'contour' | 'plot3'
+  type: 'surf' | 'mesh' | 'contour' | 'contourf' | 'plot3'
   X?: number[][]
   Y?: number[][]
   Z?: number[][]
   x?: number[]
   y?: number[]
   z?: number[]
+  levels?: number
   title?: string
   xlabel?: string
   ylabel?: string
@@ -65,23 +66,146 @@ export default function Plot3D({ data }: { data: Plot3DData }) {
 
     ctx.fillStyle = DARK.bg; ctx.fillRect(0, 0, dims.w, dims.h)
 
-    // Normalize data to [-1, 1]
-    let allX: number[] = [], allY: number[] = [], allZ: number[] = []
+    // Compute bounds via loop (avoids call-stack overflow on large meshgrids)
+    let xMin = Infinity, xMax = -Infinity
+    let yMin = Infinity, yMax = -Infinity
+    let zMin = Infinity, zMax = -Infinity
+    let hasPoints = false
+    const upd = (xv: number, yv: number, zv: number) => {
+      if (Number.isFinite(xv)) { if (xv < xMin) xMin = xv; if (xv > xMax) xMax = xv; hasPoints = true }
+      if (Number.isFinite(yv)) { if (yv < yMin) yMin = yv; if (yv > yMax) yMax = yv }
+      if (Number.isFinite(zv)) { if (zv < zMin) zMin = zv; if (zv > zMax) zMax = zv }
+    }
     if (data.X && data.Y && data.Z) {
-      for (let i = 0; i < data.X.length; i++) for (let j = 0; j < data.X[i].length; j++) {
-        allX.push(data.X[i][j]); allY.push(data.Y[i][j]); allZ.push(data.Z[i][j])
+      for (let i = 0; i < data.X.length; i++) {
+        for (let j = 0; j < data.X[i].length; j++) {
+          upd(data.X[i][j], data.Y[i][j], data.Z[i][j])
+        }
       }
     } else if (data.x && data.y && data.z) {
-      allX = data.x; allY = data.y; allZ = data.z
+      for (let i = 0; i < data.x.length; i++) upd(data.x[i], data.y[i], data.z[i])
     }
 
-    if (allX.length === 0) return
+    if (!hasPoints) return
 
-    const xMin = Math.min(...allX), xMax = Math.max(...allX)
-    const yMin = Math.min(...allY), yMax = Math.max(...allY)
-    const zMin = Math.min(...allZ), zMax = Math.max(...allZ)
     const xR = xMax - xMin || 1, yR = yMax - yMin || 1, zR = zMax - zMin || 1
     const norm = (v: number, min: number, range: number) => (v - min) / range * 2 - 1
+
+    // Dedicated crisp 2D top-down renderer for contour and contourf plots
+    if ((data.type === 'contour' || data.type === 'contourf') && data.X && data.Y && data.Z) {
+      const pad = { top: data.title ? 48 : 28, right: 64, bottom: 48, left: 60 }
+      const pw = Math.max(40, dims.w - pad.left - pad.right)
+      const ph = Math.max(40, dims.h - pad.top - pad.bottom)
+      const toX2D = (xv: number) => pad.left + ((xv - xMin) / xR) * pw
+      const toY2D = (yv: number) => pad.top + ph - ((yv - yMin) / yR) * ph
+
+      ctx.fillStyle = DARK.plotBg
+      ctx.fillRect(pad.left, pad.top, pw, ph)
+
+      const rows = data.X.length, cols = data.X[0].length
+      const nLevels = data.levels ?? 14
+      ctx.save()
+      ctx.beginPath(); ctx.rect(pad.left, pad.top, pw, ph); ctx.clip()
+
+      if (data.type === 'contourf') {
+        // Bilinearly interpolated quantized Viridis contour bands over the plot area
+        const stepPx = 2
+        for (let py = 0; py < ph; py += stepPx) {
+          const vNorm = 1 - (py + 0.5 * stepPx) / ph
+          const rf = vNorm * (rows - 1)
+          const r0 = Math.max(0, Math.min(rows - 2, Math.floor(rf)))
+          const tr = rf - r0
+          for (let px = 0; px < pw; px += stepPx) {
+            const uNorm = (px + 0.5 * stepPx) / pw
+            const cf = uNorm * (cols - 1)
+            const c0 = Math.max(0, Math.min(cols - 2, Math.floor(cf)))
+            const tc = cf - c0
+            const zVal =
+              (1 - tr) * ((1 - tc) * data.Z[r0][c0] + tc * data.Z[r0][c0 + 1]) +
+              tr * ((1 - tc) * data.Z[r0 + 1][c0] + tc * data.Z[r0 + 1][c0 + 1])
+            const band = Math.max(0, Math.min(nLevels - 1, Math.floor(((zVal - zMin) / zR) * nLevels)))
+            ctx.fillStyle = viridis(band / Math.max(1, nLevels - 1))
+            ctx.fillRect(pad.left + px, pad.top + py, stepPx + 0.5, stepPx + 0.5)
+          }
+        }
+      }
+
+      for (let l = 0; l < nLevels; l++) {
+        const level = data.type === 'contourf'
+          ? zMin + ((l + 1) * zR) / nLevels
+          : zMin + ((l + 0.5) * zR) / nLevels
+        if (data.type === 'contourf' && l === nLevels - 1) continue
+        const t = l / Math.max(1, nLevels - 1)
+        ctx.strokeStyle = data.type === 'contourf' ? 'rgba(14,14,22,0.55)' : viridis(t)
+        ctx.lineWidth = data.type === 'contourf' ? 1.1 : 1.6
+        for (let i = 0; i < rows - 1; i++) {
+          for (let j = 0; j < cols - 1; j++) {
+            const z00 = data.Z[i][j], z10 = data.Z[i + 1][j]
+            const z01 = data.Z[i][j + 1], z11 = data.Z[i + 1][j + 1]
+            const pts: [number, number][] = []
+            marchEdgeRaw(data.X, data.Y, i, j, i + 1, j, z00, z10, level, pts)
+            marchEdgeRaw(data.X, data.Y, i + 1, j, i + 1, j + 1, z10, z11, level, pts)
+            marchEdgeRaw(data.X, data.Y, i + 1, j + 1, i, j + 1, z11, z01, level, pts)
+            marchEdgeRaw(data.X, data.Y, i, j + 1, i, j, z01, z00, level, pts)
+            if (pts.length === 2) {
+              ctx.beginPath()
+              ctx.moveTo(toX2D(pts[0][0]), toY2D(pts[0][1]))
+              ctx.lineTo(toX2D(pts[1][0]), toY2D(pts[1][1]))
+              ctx.stroke()
+            } else if (pts.length === 4) {
+              // Saddle-cell disambiguation via bilinear center average
+              const zCenter = 0.25 * (z00 + z10 + z01 + z11)
+              const connect01 = (z00 >= level) === (zCenter >= level)
+              const pairs: [[number, number], [number, number]][] = connect01
+                ? [[pts[0], pts[3]], [pts[1], pts[2]]]
+                : [[pts[0], pts[1]], [pts[2], pts[3]]]
+              for (const [aPt, bPt] of pairs) {
+                ctx.beginPath()
+                ctx.moveTo(toX2D(aPt[0]), toY2D(aPt[1]))
+                ctx.lineTo(toX2D(bPt[0]), toY2D(bPt[1]))
+                ctx.stroke()
+              }
+            }
+          }
+        }
+      }
+      ctx.restore()
+      ctx.strokeStyle = DARK.axis; ctx.lineWidth = 1.5
+      ctx.strokeRect(pad.left, pad.top, pw, ph)
+
+      // Axis ticks + colorbar
+      ctx.fillStyle = DARK.text; ctx.font = '11px var(--font-mono, monospace)'; ctx.textAlign = 'center'
+      for (let k = 0; k <= 4; k++) {
+        const xv = xMin + (k / 4) * xR
+        ctx.fillText(xv.toPrecision(3).replace(/\.?0+$/, ''), toX2D(xv), pad.top + ph + 18)
+      }
+      ctx.textAlign = 'right'
+      for (let k = 0; k <= 4; k++) {
+        const yv = yMin + (k / 4) * yR
+        ctx.fillText(yv.toPrecision(3).replace(/\.?0+$/, ''), pad.left - 8, toY2D(yv) + 4)
+      }
+      const cbX = pad.left + pw + 12, cbW = 12
+      for (let py = 0; py < ph; py++) {
+        ctx.fillStyle = viridis(1 - py / ph)
+        ctx.fillRect(cbX, pad.top + py, cbW, 1.5)
+      }
+      ctx.textAlign = 'left'; ctx.font = '10px var(--font-mono, monospace)'; ctx.fillStyle = DARK.text
+      ctx.fillText(zMax.toPrecision(3), cbX + cbW + 4, pad.top + 9)
+      ctx.fillText(zMin.toPrecision(3), cbX + cbW + 4, pad.top + ph)
+      if (data.title) {
+        ctx.fillStyle = DARK.title; ctx.font = 'bold 15px var(--font-sans, sans-serif)'; ctx.textAlign = 'center'
+        ctx.fillText(data.title, pad.left + pw / 2, 26)
+      }
+      if (data.xlabel) {
+        ctx.fillStyle = DARK.text; ctx.font = '12px var(--font-sans, sans-serif)'; ctx.textAlign = 'center'
+        ctx.fillText(data.xlabel, pad.left + pw / 2, dims.h - 8)
+      }
+      if (data.ylabel) {
+        ctx.save(); ctx.fillStyle = DARK.text; ctx.font = '12px var(--font-sans, sans-serif)'; ctx.textAlign = 'center'
+        ctx.translate(16, pad.top + ph / 2); ctx.rotate(-Math.PI / 2); ctx.fillText(data.ylabel, 0, 0); ctx.restore()
+      }
+      return
+    }
 
     // Draw axes
     ctx.strokeStyle = DARK.axis; ctx.lineWidth = 1
@@ -215,6 +339,26 @@ export default function Plot3D({ data }: { data: Plot3DData }) {
       }}>PNG</button>
     </div>
   )
+}
+
+function marchEdgeRaw(
+  X: number[][],
+  Y: number[][],
+  i1: number,
+  j1: number,
+  i2: number,
+  j2: number,
+  z1: number,
+  z2: number,
+  level: number,
+  pts: [number, number][],
+) {
+  if ((z1 < level) !== (z2 < level)) {
+    const t = (level - z1) / (z2 - z1)
+    const x = X[i1][j1] + t * (X[i2][j2] - X[i1][j1])
+    const y = Y[i1][j1] + t * (Y[i2][j2] - Y[i1][j1])
+    pts.push([x, y])
+  }
 }
 
 function marchEdge(X: number[][], Y: number[][], i1: number, j1: number, i2: number, j2: number, z1: number, z2: number, level: number, pts: [number, number][], xMin: number, xR: number, yMin: number, yR: number) {

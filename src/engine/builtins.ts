@@ -1,7 +1,9 @@
 // MatFree Engine - Built-in Functions
 
-import { Value, Matrix, RuntimeError, CellArray } from './value'
+import { Value, Matrix, RuntimeError, CellArray, complexMul, complexDiv, finalizeImag, randu, randnScalar, getRngState, setRngSeed } from './value'
 import type { Interpreter } from './interpreter'
+import type { PlotFigure, PlotSeries, SubplotCell } from './plot'
+import { matrixNorm, svdDecomp } from './linalg'
 import { getScientificBuiltin, hasScientificBuiltin, allScientificNames } from './scientific'
 import { getSymbolicBuiltin, hasSymbolicBuiltin, allSymbolicNames } from './symbolic'
 import { getAdvancedBuiltin, hasAdvancedBuiltin, allAdvancedNames } from './advanced'
@@ -55,25 +57,157 @@ function sampleVariance(v: number[]): number {
   return v.reduce((s, x) => s + (x - mu) ** 2, 0) / Math.max(1, v.length - 1)
 }
 
+// ─── Principal-branch complex elementary functions & broadcasting ─────────────
+
+function cSqrt(xr: number, xi: number): [number, number] {
+  if (xi === 0) return xr >= 0 ? [Math.sqrt(xr), 0] : [0, Math.sqrt(-xr)]
+  const r = Math.hypot(xr, xi)
+  if (xr >= 0) {
+    const u = Math.sqrt(0.5 * (r + xr))
+    return [u, u === 0 ? 0 : xi / (2 * u)]
+  }
+  const v = (xi < 0 ? -1 : 1) * Math.sqrt(0.5 * (r - xr))
+  return [v === 0 ? 0 : xi / (2 * v), v]
+}
+
+function cLog(xr: number, xi: number): [number, number] {
+  if (xi === 0 && xr >= 0) return [Math.log(xr), 0]
+  return [Math.log(Math.hypot(xr, xi)), Math.atan2(xi, xr)]
+}
+
+function cExp(xr: number, xi: number): [number, number] {
+  if (xi === 0) return [Math.exp(xr), 0]
+  const ex = Math.exp(xr)
+  return [ex * Math.cos(xi), ex * Math.sin(xi)]
+}
+
+function applyComplexElem(
+  v: Value,
+  realFast: ((x: number) => number) | null,
+  complexFn: (re: number, im: number) => [number, number],
+  domainAlwaysReal: (x: number) => boolean = () => true,
+): Value {
+  const m = mat(v)
+  if (!m.imag && realFast && m.data.every(domainAlwaysReal)) {
+    return Value.fromMatrix(new Matrix(m.rows, m.cols, m.data.map(realFast)))
+  }
+  const n = m.numel()
+  const outRe = new Array<number>(n)
+  const outIm = new Array<number>(n)
+  for (let i = 0; i < n; i++) {
+    const [rr, ri] = complexFn(m.data[i], m.imag ? m.imag[i] : 0)
+    outRe[i] = rr
+    outIm[i] = ri
+  }
+  return Value.fromMatrix(new Matrix(m.rows, m.cols, outRe, finalizeImag(outIm)))
+}
+
+function applyBinaryElemBroadcast(v1: Value, v2: Value, fn: (x: number, y: number) => number): Value {
+  const m1 = mat(v1), m2 = mat(v2)
+  if (m1.isScalar() && m2.isScalar()) return Value.fromScalar(fn(m1.data[0], m2.data[0]))
+  const rOk = m1.rows === m2.rows || m1.rows === 1 || m2.rows === 1
+  const cOk = m1.cols === m2.cols || m1.cols === 1 || m2.cols === 1
+  if (!rOk || !cOk) throw new RuntimeError(`Matrix dimensions must agree (${m1.rows}x${m1.cols} vs ${m2.rows}x${m2.cols})`)
+  const rows = Math.max(m1.rows, m2.rows), cols = Math.max(m1.cols, m2.cols)
+  const out = new Matrix(rows, cols)
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      out.set(r, c, fn(m1.getWithBroadcast(r, c), m2.getWithBroadcast(r, c)))
+    }
+  }
+  return Value.fromMatrix(out)
+}
+
+function parseDimsArgs(a: Value[]): [number, number] {
+  if (a.length === 0) return [1, 1]
+  if (a.length === 1) {
+    const m = mat(a[0])
+    if (m.numel() >= 2) return [Math.max(0, Math.floor(m.data[0])), Math.max(0, Math.floor(m.data[1]))]
+    const n = Math.max(0, Math.floor(m.data[0] ?? 0))
+    return [n, n]
+  }
+  return [Math.max(0, Math.floor(num(a[0]))), Math.max(0, Math.floor(num(a[1])))]
+}
+
+function reduceComplexDim(
+  m: Matrix,
+  dimArg: number | null,
+  fnReal: (v: number[]) => number,
+  fnComplex: (re: number[], im: number[]) => [number, number],
+): Value {
+  if (!m.imag) return reduceDim(m, dimArg, fnReal)
+  if (dimArg === null && isVecM(m)) {
+    const [rr, ri] = fnComplex([...m.data], [...m.imag])
+    return Value.fromComplex(rr, ri)
+  }
+  const dim = dimArg ?? 1
+  if (dim === 2) {
+    const outRe = new Array<number>(m.rows), outIm = new Array<number>(m.rows)
+    for (let r = 0; r < m.rows; r++) {
+      const sRe: number[] = [], sIm: number[] = []
+      for (let c = 0; c < m.cols; c++) { sRe.push(m.get(r, c)); sIm.push(m.getIm(r, c)) }
+      ;[outRe[r], outIm[r]] = fnComplex(sRe, sIm)
+    }
+    return Value.fromMatrix(new Matrix(m.rows, 1, outRe, finalizeImag(outIm)))
+  } else {
+    const outRe = new Array<number>(m.cols), outIm = new Array<number>(m.cols)
+    for (let c = 0; c < m.cols; c++) {
+      const sRe: number[] = [], sIm: number[] = []
+      for (let r = 0; r < m.rows; r++) { sRe.push(m.get(r, c)); sIm.push(m.getIm(r, c)) }
+      ;[outRe[c], outIm[c]] = fnComplex(sRe, sIm)
+    }
+    return Value.fromMatrix(new Matrix(1, m.cols, outRe, finalizeImag(outIm)))
+  }
+}
+
 // Math functions
-reg('sin', (a) => applyElem(a[0], Math.sin))
-reg('cos', (a) => applyElem(a[0], Math.cos))
-reg('tan', (a) => applyElem(a[0], Math.tan))
-reg('asin', (a) => applyElem(a[0], Math.asin))
-reg('acos', (a) => applyElem(a[0], Math.acos))
-reg('atan', (a) => applyElem(a[0], Math.atan))
-reg('atan2', (a) => { const m1 = mat(a[0]), m2 = mat(a[1]); return Value.fromMatrix(new Matrix(m1.rows, m1.cols, m1.data.map((v, i) => Math.atan2(v, m2.data[i])))) })
-reg('sinh', (a) => applyElem(a[0], Math.sinh))
-reg('cosh', (a) => applyElem(a[0], Math.cosh))
-reg('tanh', (a) => applyElem(a[0], Math.tanh))
-reg('exp', (a) => applyElem(a[0], Math.exp))
-reg('log', (a) => applyElem(a[0], Math.log))
-reg('log2', (a) => applyElem(a[0], Math.log2))
-reg('log10', (a) => applyElem(a[0], Math.log10))
-reg('sqrt', (a) => applyElem(a[0], Math.sqrt))
+reg('sin', (a) => applyComplexElem(a[0], Math.sin, (x, y) => [Math.sin(x) * Math.cosh(y), Math.cos(x) * Math.sinh(y)]))
+reg('cos', (a) => applyComplexElem(a[0], Math.cos, (x, y) => [Math.cos(x) * Math.cosh(y), -Math.sin(x) * Math.sinh(y)]))
+reg('tan', (a) => applyComplexElem(a[0], Math.tan, (x, y) => {
+  return complexDiv(Math.sin(x) * Math.cosh(y), Math.cos(x) * Math.sinh(y), Math.cos(x) * Math.cosh(y), -Math.sin(x) * Math.sinh(y))
+}))
+reg('asin', (a) => applyComplexElem(a[0], Math.asin, (x, y) => {
+  if (y === 0 && Math.abs(x) <= 1) return [Math.asin(x), 0]
+  // -i * log(i*z + sqrt(1 - z^2))
+  const [z2r, z2i] = complexMul(x, y, x, y)
+  const [sr, si] = cSqrt(1 - z2r, -z2i)
+  const [lr, li] = cLog(-y + sr, x + si)
+  return [li, -lr]
+}, x => Math.abs(x) <= 1))
+reg('acos', (a) => applyComplexElem(a[0], Math.acos, (x, y) => {
+  if (y === 0 && Math.abs(x) <= 1) return [Math.acos(x), 0]
+  // -i * log(z + i * sqrt(1 - z^2))
+  const [z2r, z2i] = complexMul(x, y, x, y)
+  const [sr, si] = cSqrt(1 - z2r, -z2i)
+  const [lr, li] = cLog(x - si, y + sr)
+  return [li, -lr]
+}, x => Math.abs(x) <= 1))
+reg('atan', (a) => applyComplexElem(a[0], Math.atan, (x, y) => {
+  if (y === 0) return [Math.atan(x), 0]
+  // (i/2) * log((1 - i*z) / (1 + i*z)) where i*z = -y + i*x
+  const [qr, qi] = complexDiv(1 + y, -x, 1 - y, x)
+  const [lr, li] = cLog(qr, qi)
+  return [-0.5 * li, 0.5 * lr]
+}))
+reg('atan2', (a) => applyBinaryElemBroadcast(a[0], a[1], Math.atan2))
+reg('sinh', (a) => applyComplexElem(a[0], Math.sinh, (x, y) => [Math.sinh(x) * Math.cos(y), Math.cosh(x) * Math.sin(y)]))
+reg('cosh', (a) => applyComplexElem(a[0], Math.cosh, (x, y) => [Math.cosh(x) * Math.cos(y), Math.sinh(x) * Math.sin(y)]))
+reg('tanh', (a) => applyComplexElem(a[0], Math.tanh, (x, y) => {
+  return complexDiv(Math.sinh(x) * Math.cos(y), Math.cosh(x) * Math.sin(y), Math.cosh(x) * Math.cos(y), Math.sinh(x) * Math.sin(y))
+}))
+reg('exp', (a) => applyComplexElem(a[0], Math.exp, cExp))
+reg('log', (a) => applyComplexElem(a[0], Math.log, cLog, x => x >= 0 || Number.isNaN(x)))
+reg('log2', (a) => applyComplexElem(a[0], Math.log2, (x, y) => {
+  const [lr, li] = cLog(x, y)
+  return [lr / Math.LN2, li / Math.LN2]
+}, x => x >= 0 || Number.isNaN(x)))
+reg('log10', (a) => applyComplexElem(a[0], Math.log10, (x, y) => {
+  const [lr, li] = cLog(x, y)
+  return [lr / Math.LN10, li / Math.LN10]
+}, x => x >= 0 || Number.isNaN(x)))
+reg('sqrt', (a) => applyComplexElem(a[0], Math.sqrt, cSqrt, x => x >= 0 || Number.isNaN(x)))
 reg('abs', (a) => {
   const m = mat(a[0])
-  // Complex values (e.g. from fft) -> magnitude
   if (m.imag) {
     const im = m.imag
     return Value.fromMatrix(new Matrix(m.rows, m.cols, m.data.map((re, i) => Math.hypot(re, im[i]))))
@@ -84,7 +218,6 @@ reg('abs', (a) => {
 // Complex number utilities
 reg('real', (a) => {
   const m = mat(a[0])
-  // real part is always the .data; if no imag, it's the whole value
   return Value.fromMatrix(new Matrix(m.rows, m.cols, [...m.data]))
 })
 reg('imag', (a) => {
@@ -94,9 +227,7 @@ reg('imag', (a) => {
 })
 reg('conj', (a) => {
   const m = mat(a[0])
-  const r = new Matrix(m.rows, m.cols, [...m.data])
-  if (m.imag) r.imag = m.imag.map(v => -v)
-  return Value.fromMatrix(r)
+  return Value.fromMatrix(new Matrix(m.rows, m.cols, [...m.data], m.imag ? m.imag.map(v => -v) : undefined))
 })
 reg('angle', (a) => {
   const m = mat(a[0])
@@ -107,13 +238,24 @@ reg('angle', (a) => {
   }
   return Value.fromMatrix(new Matrix(m.rows, m.cols, out))
 })
-reg('ceil', (a) => applyElem(a[0], Math.ceil))
-reg('floor', (a) => applyElem(a[0], Math.floor))
-reg('round', (a) => applyElem(a[0], Math.round))
-reg('fix', (a) => applyElem(a[0], (v) => v > 0 ? Math.floor(v) : Math.ceil(v)))
-reg('mod', (a) => { const m1 = mat(a[0]), m2 = mat(a[1]); return Value.fromMatrix(new Matrix(m1.rows, m1.cols, m1.data.map((v, i) => v - Math.floor(v / m2.data[i % m2.data.length]) * m2.data[i % m2.data.length]))) })
-reg('rem', (a) => Value.fromScalar(num(a[0]) % num(a[1])))
-reg('sign', (a) => applyElem(a[0], Math.sign))
+reg('ceil', (a) => applyComplexElem(a[0], Math.ceil, (r, i) => [Math.ceil(r), Math.ceil(i)]))
+reg('floor', (a) => applyComplexElem(a[0], Math.floor, (r, i) => [Math.floor(r), Math.floor(i)]))
+reg('round', (a) => applyComplexElem(a[0], Math.round, (r, i) => [Math.round(r), Math.round(i)]))
+const fixScalar = (v: number) => (v > 0 ? Math.floor(v) : Math.ceil(v))
+reg('fix', (a) => applyComplexElem(a[0], fixScalar, (r, i) => [fixScalar(r), fixScalar(i)]))
+reg('mod', (a) => applyBinaryElemBroadcast(a[0], a[1], (x, y) => {
+  if (y === 0) return x
+  return x - Math.floor(x / y) * y
+}))
+reg('rem', (a) => applyBinaryElemBroadcast(a[0], a[1], (x, y) => {
+  if (y === 0) return NaN
+  return x % y
+}))
+reg('sign', (a) => applyComplexElem(a[0], Math.sign, (r, i) => {
+  if (i === 0) return [Math.sign(r), 0]
+  const mag = Math.hypot(r, i)
+  return mag === 0 ? [0, 0] : [r / mag, i / mag]
+}))
 // max/min: extremum(A), [m,i] = extremum(A), extremum(A,B) elementwise,
 // extremum(A,[],dim). Vector → scalar; matrix → column-wise (MATLAB).
 function extremum(a: Value[], interp: Interpreter, better: (x: number, y: number) => boolean): Value {
@@ -154,86 +296,120 @@ function extremum(a: Value[], interp: Interpreter, better: (x: number, y: number
 }
 reg('max', (a, interp) => extremum(a, interp, (x, y) => x > y))
 reg('min', (a, interp) => extremum(a, interp, (x, y) => x < y))
-reg('sum', (a) => reduceDim(mat(a[0]), dimOf(a, 1), v => v.reduce((s, x) => s + x, 0)))
-reg('prod', (a) => reduceDim(mat(a[0]), dimOf(a, 1), v => v.reduce((s, x) => s * x, 1)))
+reg('sum', (a) => reduceComplexDim(
+  mat(a[0]),
+  dimOf(a, 1),
+  v => v.reduce((s, x) => s + x, 0),
+  (re, im) => [re.reduce((s, x) => s + x, 0), im.reduce((s, x) => s + x, 0)],
+))
+reg('prod', (a) => reduceComplexDim(
+  mat(a[0]),
+  dimOf(a, 1),
+  v => v.reduce((s, x) => s * x, 1),
+  (re, im) => {
+    let pr = 1, pi = 0
+    for (let i = 0; i < re.length; i++) [pr, pi] = complexMul(pr, pi, re[i], im[i])
+    return [pr, pi]
+  },
+))
 
-// Cumulative ops run down columns for matrices (MATLAB), flat for vectors.
-function cumDim(m: Matrix, dimArg: number | null, step: (acc: number, x: number) => number, init: number): Value {
+function cumComplexDim(
+  m: Matrix,
+  dimArg: number | null,
+  stepReal: (acc: number, x: number) => number,
+  stepComplex: (ar: number, ai: number, xr: number, xi: number) => [number, number],
+  initRe: number,
+): Value {
+  if (!m.imag) {
+    if (dimArg === null && isVecM(m)) {
+      let s = initRe
+      return Value.fromMatrix(new Matrix(m.rows, m.cols, m.data.map(v => (s = stepReal(s, v)))))
+    }
+    const dim = dimArg ?? 1
+    const r = new Matrix(m.rows, m.cols)
+    if (dim === 2) {
+      for (let row = 0; row < m.rows; row++) {
+        let s = initRe
+        for (let c = 0; c < m.cols; c++) { s = stepReal(s, m.get(row, c)); r.set(row, c, s) }
+      }
+    } else {
+      for (let c = 0; c < m.cols; c++) {
+        let s = initRe
+        for (let row = 0; row < m.rows; row++) { s = stepReal(s, m.get(row, c)); r.set(row, c, s) }
+      }
+    }
+    return Value.fromMatrix(r)
+  }
+  const rRe = new Array<number>(m.numel()), rIm = new Array<number>(m.numel())
   if (dimArg === null && isVecM(m)) {
-    let s = init
-    return Value.fromMatrix(new Matrix(m.rows, m.cols, m.data.map(v => (s = step(s, v)))))
+    let sr = initRe, si = 0
+    for (let i = 0; i < m.numel(); i++) {
+      ;[sr, si] = stepComplex(sr, si, m.data[i], m.imag[i])
+      rRe[i] = sr; rIm[i] = si
+    }
+    return Value.fromMatrix(new Matrix(m.rows, m.cols, rRe, finalizeImag(rIm)))
   }
   const dim = dimArg ?? 1
-  const r = new Matrix(m.rows, m.cols)
   if (dim === 2) {
-    for (let row = 0; row < m.rows; row++) { let s = init; for (let c = 0; c < m.cols; c++) { s = step(s, m.get(row, c)); r.set(row, c, s) } }
+    for (let row = 0; row < m.rows; row++) {
+      let sr = initRe, si = 0
+      for (let c = 0; c < m.cols; c++) {
+        ;[sr, si] = stepComplex(sr, si, m.get(row, c), m.getIm(row, c))
+        rRe[row * m.cols + c] = sr; rIm[row * m.cols + c] = si
+      }
+    }
   } else {
-    for (let c = 0; c < m.cols; c++) { let s = init; for (let row = 0; row < m.rows; row++) { s = step(s, m.get(row, c)); r.set(row, c, s) } }
+    for (let c = 0; c < m.cols; c++) {
+      let sr = initRe, si = 0
+      for (let row = 0; row < m.rows; row++) {
+        ;[sr, si] = stepComplex(sr, si, m.get(row, c), m.getIm(row, c))
+        rRe[row * m.cols + c] = sr; rIm[row * m.cols + c] = si
+      }
+    }
   }
-  return Value.fromMatrix(r)
+  return Value.fromMatrix(new Matrix(m.rows, m.cols, rRe, finalizeImag(rIm)))
 }
-reg('cumsum', (a) => cumDim(mat(a[0]), dimOf(a, 1), (s, x) => s + x, 0))
-reg('cumprod', (a) => cumDim(mat(a[0]), dimOf(a, 1), (s, x) => s * x, 1))
 
-// Matrix creation
+reg('cumsum', (a) => cumComplexDim(mat(a[0]), dimOf(a, 1), (s, x) => s + x, (ar, ai, xr, xi) => [ar + xr, ai + xi], 0))
+reg('cumprod', (a) => cumComplexDim(mat(a[0]), dimOf(a, 1), (s, x) => s * x, complexMul, 1))
+
+// Matrix creation (supports scalar n, two scalars (r, c), or size vector [r, c])
 reg('zeros', (a) => {
   if (a.length === 0) return Value.fromScalar(0)
-  if (a.length === 1) { const n = num(a[0]); return Value.fromMatrix(Matrix.zeros(n, n)) }
-  return Value.fromMatrix(Matrix.zeros(num(a[0]), num(a[1])))
+  const [r, c] = parseDimsArgs(a)
+  return Value.fromMatrix(Matrix.zeros(r, c))
 })
 reg('ones', (a) => {
   if (a.length === 0) return Value.fromScalar(1)
-  if (a.length === 1) { const n = num(a[0]); return Value.fromMatrix(Matrix.ones(n, n)) }
-  return Value.fromMatrix(Matrix.ones(num(a[0]), num(a[1])))
+  const [r, c] = parseDimsArgs(a)
+  return Value.fromMatrix(Matrix.ones(r, c))
 })
-reg('eye', (a) => { const n = a.length > 0 ? num(a[0]) : 1; return Value.fromMatrix(Matrix.eye(n)) })
+reg('eye', (a) => {
+  if (a.length === 0) return Value.fromScalar(1)
+  const [r, c] = parseDimsArgs(a)
+  return Value.fromMatrix(Matrix.eye(r, c))
+})
 reg('rand', (a) => {
   if (a.length === 0) return Value.fromScalar(randu())
-  if (a.length === 1) { const n = num(a[0]); return Value.fromMatrix(randMat(n, n)) }
-  return Value.fromMatrix(randMat(num(a[0]), num(a[1])))
+  const [r, c] = parseDimsArgs(a)
+  return Value.fromMatrix(Matrix.rand(r, c))
 })
 reg('randn', (a) => {
-  if (a.length === 0) { const u1 = randu(), u2 = randu(); return Value.fromScalar(Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2)) }
-  if (a.length === 1) { const n = num(a[0]); return Value.fromMatrix(randnMat(n, n)) }
-  return Value.fromMatrix(randnMat(num(a[0]), num(a[1])))
+  if (a.length === 0) return Value.fromScalar(randnScalar())
+  const [r, c] = parseDimsArgs(a)
+  return Value.fromMatrix(Matrix.randn(r, c))
 })
 
-// ─── Seeded RNG (simple mulberry32) ───────────────────────────────────────────
-let _rngState = (Math.random() * 0xffffffff) >>> 0
-function randu(): number {
-  let t = _rngState += 0x6D2B79F5
-  t = Math.imul(t ^ (t >>> 15), t | 1)
-  t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
-  return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-}
-function randnMat(r: number, c: number): Matrix {
-  const m = new Matrix(r, c)
-  for (let i = 0; i < r * c; i++) {
-    const u1 = randu(), u2 = randu()
-    m.data[i] = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2)
-  }
-  return m
-}
-function randMat(r: number, c: number): Matrix {
-  const m = new Matrix(r, c)
-  for (let i = 0; i < r * c; i++) m.data[i] = randu()
-  return m
-}
-reg('rng', (a, interp) => {
-  if (a.length === 0) {
-    // return current seed as scalar (best effort)
-    return Value.fromScalar(_rngState >>> 0)
-  }
-  if (!a[0]) { _rngState = 1; return Value.empty() }
+reg('rng', (a) => {
+  if (a.length === 0) return Value.fromScalar(getRngState())
+  if (!a[0]) { setRngSeed(1); return Value.empty() }
   if (a[0].isString()) {
     const s = a[0].string().toLowerCase()
-    if (s === 'shuffle' || s === 'default') {
-      _rngState = (Date.now() & 0xffffffff) >>> 0
-    }
+    if (s === 'default') setRngSeed(1)
+    else if (s === 'shuffle') setRngSeed((Date.now() & 0xffffffff) >>> 0)
     return Value.empty()
   }
-  // numeric seed
-  _rngState = (Math.floor(num(a[0])) >>> 0) || 1
+  setRngSeed(num(a[0]))
   return Value.empty()
 })
 reg('randperm', (a) => {
@@ -282,13 +458,35 @@ reg('colon', (a) => {
 })
 reg('diag', (a) => {
   const m = mat(a[0])
-  if (m.rows === 1 || m.cols === 1) {
-    const d = m.data; const n = d.length; const r = Matrix.zeros(n, n)
-    for (let i = 0; i < n; i++) r.set(i, i, d[i]); return Value.fromMatrix(r)
+  const k = a.length > 1 ? Math.round(num(a[1])) : 0
+  // Vector (including scalar when k != 0) -> construct square matrix with v on k-th diagonal
+  const isVecInput = (m.rows === 1 || m.cols === 1) && !(m.rows === 1 && m.cols === 1 && k === 0)
+  if (isVecInput) {
+    const n = m.numel()
+    const sz = n + Math.abs(k)
+    const r = Matrix.zeros(sz, sz)
+    const rOff = k < 0 ? -k : 0
+    const cOff = k > 0 ? k : 0
+    for (let i = 0; i < n; i++) {
+      r.set(rOff + i, cOff + i, m.data[i])
+      if (m.imag) r.setIm(rOff + i, cOff + i, m.imag[i])
+    }
+    return Value.fromMatrix(r)
   }
-  const n = Math.min(m.rows, m.cols); const d = new Array(n)
-  for (let i = 0; i < n; i++) d[i] = m.get(i, i)
-  return Value.fromMatrix(new Matrix(1, n, d))
+  if (m.rows === 1 && m.cols === 1 && k === 0) {
+    return Value.fromMatrix(m.clone())
+  }
+  // 2D matrix -> extract k-th diagonal (c = r + k) as a column vector
+  const dRe: number[] = []
+  const dIm: number[] | undefined = m.imag ? [] : undefined
+  for (let r = 0; r < m.rows; r++) {
+    const c = r + k
+    if (c >= 0 && c < m.cols) {
+      dRe.push(m.get(r, c))
+      if (dIm) dIm.push(m.getIm(r, c))
+    }
+  }
+  return Value.fromMatrix(new Matrix(dRe.length, dRe.length === 0 ? 0 : 1, dRe, finalizeImag(dIm)))
 })
 reg('reshape', (a) => {
   const m = mat(a[0])
@@ -376,42 +574,63 @@ reg('isscalar', (a) => Value.fromLogical(mat(a[0]).isScalar()))
 reg('isvector', (a) => { const m = mat(a[0]); return Value.fromLogical(m.rows === 1 || m.cols === 1) })
 
 // Linear algebra
-reg('det', (a) => Value.fromScalar(mat(a[0]).det()))
+reg('det', (a) => {
+  const [dr, di] = mat(a[0]).detComplex()
+  return Value.fromComplex(dr, di)
+})
 reg('inv', (a) => Value.fromMatrix(mat(a[0]).inv()))
-reg('trace', (a) => Value.fromScalar(mat(a[0]).trace()))
-reg('norm', (a) => Value.fromScalar(mat(a[0]).norm()))
-reg('rank', (a, interp) => {
+reg('trace', (a) => {
+  const [tr, ti] = mat(a[0]).traceComplex()
+  return Value.fromComplex(tr, ti)
+})
+reg('norm', (a) => {
   const m = mat(a[0])
+  const p = a.length > 1 && a[1] !== undefined
+    ? (a[1].isString() ? a[1].string() : num(a[1]))
+    : 2
+  return Value.fromScalar(matrixNorm(m, p))
+})
+reg('rank', (a) => {
+  const m = mat(a[0])
+  if (m.numel() === 0) return Value.fromScalar(0)
   const tolArg = a.length > 1 ? num(a[1]) : null
-  // Prefer SVD singular values for robust rank
-  let svs: number[] = []
-  try {
-    const sv = interp.callBuiltin('svd', [a[0]])
-    svs = [...sv.toMatrix().data]
-  } catch {
-    // crude fallback using column norms
-    for (let c = 0; c < m.cols; c++) {
-      let s = 0; for (let r = 0; r < m.rows; r++) s += m.get(r, c) * m.get(r, c)
-      svs.push(Math.sqrt(s))
-    }
-    svs.sort((x, y) => y - x)
-  }
+  const { s: svs } = svdDecomp(m)
   if (!svs.length) return Value.fromScalar(0)
-  const maxS = Math.max(...svs)
+  const maxS = svs[0]
   const eps = 2.220446049250313e-16
   const tol = tolArg ?? (Math.max(m.rows, m.cols) * eps * Math.max(1, maxS))
   let r = 0
   for (const s of svs) if (s > tol) r++
   return Value.fromScalar(r)
 })
-reg('dot', (a) => { const m1 = mat(a[0]), m2 = mat(a[1]); return Value.fromScalar(m1.data.reduce((s, v, i) => s + v * m2.data[i], 0)) })
+reg('dot', (a) => {
+  const m1 = mat(a[0]), m2 = mat(a[1])
+  if (m1.numel() !== m2.numel()) throw new RuntimeError('dot: vectors must have the same length')
+  if (!m1.imag && !m2.imag) {
+    return Value.fromScalar(m1.data.reduce((s, v, i) => s + v * m2.data[i], 0))
+  }
+  let sr = 0, si = 0
+  for (let i = 0; i < m1.data.length; i++) {
+    // Sesquilinear inner product conj(a_i) * b_i
+    const ar = m1.data[i], ai = m1.imag ? -m1.imag[i] : 0
+    const br = m2.data[i], bi = m2.imag ? m2.imag[i] : 0
+    const [pr, pi] = complexMul(ar, ai, br, bi)
+    sr += pr; si += pi
+  }
+  return Value.fromComplex(sr, si)
+})
 reg('cross', (a) => {
   const u = mat(a[0]).data, v = mat(a[1]).data
   return Value.fromMatrix(new Matrix(1, 3, [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]))
 })
 
-// Statistics (vector → scalar; matrix → column-wise, MATLAB semantics)
-reg('mean', (a) => reduceDim(mat(a[0]), dimOf(a, 1), v => v.reduce((s, x) => s + x, 0) / v.length))
+// Statistics (vector → scalar; matrix → column-wise)
+reg('mean', (a) => reduceComplexDim(
+  mat(a[0]),
+  dimOf(a, 1),
+  v => v.reduce((s, x) => s + x, 0) / v.length,
+  (re, im) => [re.reduce((s, x) => s + x, 0) / re.length, im.reduce((s, x) => s + x, 0) / im.length],
+))
 reg('median', (a) => reduceDim(mat(a[0]), dimOf(a, 1), v => {
   const d = [...v].sort((x, y) => x - y)
   const n = d.length
@@ -421,26 +640,51 @@ reg('std', (a) => reduceDim(mat(a[0]), dimOf(a, 1), v => Math.sqrt(sampleVarianc
 reg('var', (a) => reduceDim(mat(a[0]), dimOf(a, 1), v => sampleVariance(v)))
 reg('sort', (a, interp) => {
   const m = mat(a[0])
-  const desc = a.length > 1 && a[1] !== undefined && a[1].isString() && a[1].string() === 'descend'
-  const cmp = (x: number, y: number) => desc ? y - x : x - y
+  let dimArg: number | null = null
+  let desc = false
+  for (let k = 1; k < a.length; k++) {
+    if (a[k] === undefined) continue
+    if (a[k].isString()) {
+      const s = a[k].string().toLowerCase()
+      if (s === 'descend') desc = true
+      else if (s === 'ascend') desc = false
+    } else {
+      dimArg = Math.round(num(a[k]))
+    }
+  }
+  const cmp = (x: number, y: number) => {
+    if (Number.isNaN(x) && Number.isNaN(y)) return 0
+    if (Number.isNaN(x)) return 1 // NaNs sort to the end
+    if (Number.isNaN(y)) return -1
+    return desc ? y - x : x - y
+  }
   const wantIdx = interp.getNargout() >= 2
   const sortSlice = (v: number[]): [number[], number[]] => {
     const order = v.map((_, i) => i).sort((i, j) => cmp(v[i], v[j]))
-    return [order.map(i => v[i]), order.map(i => i + 1)] // values, 1-based positions
+    return [order.map(i => v[i]), order.map(i => i + 1)]
   }
-  if (isVecM(m)) {
+  if (dimArg === null && isVecM(m)) {
     const [vals, idxs] = sortSlice([...m.data])
     const sorted = new Matrix(m.rows, m.cols, vals)
     if (wantIdx) return Value.fromCell({ rows: 1, cols: 2, data: [Value.fromMatrix(sorted), Value.fromMatrix(new Matrix(m.rows, m.cols, idxs))] })
     return Value.fromMatrix(sorted)
   }
-  // Matrix: sort each column independently (MATLAB)
+  const dim = dimArg ?? 1
   const sorted = new Matrix(m.rows, m.cols), indices = new Matrix(m.rows, m.cols)
-  for (let c = 0; c < m.cols; c++) {
-    const col: number[] = []
-    for (let r = 0; r < m.rows; r++) col.push(m.get(r, c))
-    const [vals, idxs] = sortSlice(col)
-    for (let r = 0; r < m.rows; r++) { sorted.set(r, c, vals[r]); indices.set(r, c, idxs[r]) }
+  if (dim === 2) {
+    for (let r = 0; r < m.rows; r++) {
+      const row: number[] = []
+      for (let c = 0; c < m.cols; c++) row.push(m.get(r, c))
+      const [vals, idxs] = sortSlice(row)
+      for (let c = 0; c < m.cols; c++) { sorted.set(r, c, vals[c]); indices.set(r, c, idxs[c]) }
+    }
+  } else {
+    for (let c = 0; c < m.cols; c++) {
+      const col: number[] = []
+      for (let r = 0; r < m.rows; r++) col.push(m.get(r, c))
+      const [vals, idxs] = sortSlice(col)
+      for (let r = 0; r < m.rows; r++) { sorted.set(r, c, vals[r]); indices.set(r, c, idxs[r]) }
+    }
   }
   if (wantIdx) return Value.fromCell({ rows: 1, cols: 2, data: [Value.fromMatrix(sorted), Value.fromMatrix(indices)] })
   return Value.fromMatrix(sorted)
@@ -504,11 +748,43 @@ reg('isa', (a) => Value.fromLogical(a[0].className() === a[1].string()))
 reg('isnumeric', (a) => Value.fromLogical(a[0].isMatrix() && !a[0].matrix().logical))
 reg('ischar', (a) => Value.fromLogical(a[0].isString() || (a[0].isMatrix() && !!a[0].matrix().chars)))
 reg('islogical', (a) => Value.fromLogical(a[0].isMatrix() && !!a[0].matrix().logical))
-reg('isinf', (a) => applyLogical(a[0], v => !isFinite(v) && !isNaN(v) ? 1 : 0))
-reg('isnan', (a) => applyLogical(a[0], v => isNaN(v) ? 1 : 0))
-reg('isfinite', (a) => applyLogical(a[0], v => isFinite(v) ? 1 : 0))
-reg('double', (a) => { if (a[0].isMatrix()) return a[0]; return Value.fromScalar(num(a[0])) })
-reg('logical', (a) => applyLogical(a[0], v => v !== 0 ? 1 : 0))
+reg('isinf', (a) => {
+  const m = mat(a[0])
+  return Value.fromMatrix(Matrix.logicalFrom(m.rows, m.cols, m.data.map((re, i) => {
+    const im = m.imag ? m.imag[i] : 0
+    return ((!isFinite(re) && !isNaN(re)) || (!isFinite(im) && !isNaN(im))) ? 1 : 0
+  })))
+})
+reg('isnan', (a) => {
+  const m = mat(a[0])
+  return Value.fromMatrix(Matrix.logicalFrom(m.rows, m.cols, m.data.map((re, i) => {
+    const im = m.imag ? m.imag[i] : 0
+    return (isNaN(re) || isNaN(im)) ? 1 : 0
+  })))
+})
+reg('isfinite', (a) => {
+  const m = mat(a[0])
+  return Value.fromMatrix(Matrix.logicalFrom(m.rows, m.cols, m.data.map((re, i) => {
+    const im = m.imag ? m.imag[i] : 0
+    return (isFinite(re) && isFinite(im)) ? 1 : 0
+  })))
+})
+reg('double', (a) => {
+  if (a[0].isMatrix()) {
+    const m = a[0].matrix().clone()
+    delete m.logical
+    delete m.chars
+    return Value.fromMatrix(m)
+  }
+  return Value.fromScalar(num(a[0]))
+})
+reg('logical', (a) => {
+  const m = mat(a[0])
+  return Value.fromMatrix(Matrix.logicalFrom(m.rows, m.cols, m.data.map((re, i) => {
+    const im = m.imag ? m.imag[i] : 0
+    return (re !== 0 || im !== 0) ? 1 : 0
+  })))
+})
 reg('true', (a) => logicalFill(a, 1))
 reg('false', (a) => logicalFill(a, 0))
 reg('char', (a) => {
@@ -567,34 +843,51 @@ reg('nargout', () => Value.fromScalar(0))
 // Logical
 reg('any', (a) => {
   const m = mat(a[0])
-  if (isVecM(m)) return Value.fromLogical(m.data.some(v => v !== 0))
-  return reduceDim(m, dimOf(a, 1), v => v.some(x => x !== 0) ? 1 : 0)
+  const nz = m.imag ? m.data.map((re, i) => (re !== 0 || m.imag![i] !== 0) ? 1 : 0) : m.data
+  const mNz = m.imag ? new Matrix(m.rows, m.cols, nz) : m
+  if (dimOf(a, 1) === null && isVecM(mNz)) return Value.fromLogical(mNz.data.some(v => v !== 0))
+  return reduceDim(mNz, dimOf(a, 1), v => v.some(x => x !== 0) ? 1 : 0)
 })
 reg('all', (a) => {
   const m = mat(a[0])
-  if (isVecM(m)) return Value.fromLogical(m.data.every(v => v !== 0))
-  return reduceDim(m, dimOf(a, 1), v => v.every(x => x !== 0) ? 1 : 0)
+  const nz = m.imag ? m.data.map((re, i) => (re !== 0 || m.imag![i] !== 0) ? 1 : 0) : m.data
+  const mNz = m.imag ? new Matrix(m.rows, m.cols, nz) : m
+  if (dimOf(a, 1) === null && isVecM(mNz)) return Value.fromLogical(mNz.data.every(v => v !== 0))
+  return reduceDim(mNz, dimOf(a, 1), v => v.every(x => x !== 0) ? 1 : 0)
 })
 reg('find', (a, interp) => {
   const m = mat(a[0])
   if (interp.getNargout() >= 2) {
-    // [row, col, val] = find(X): column-major order, 1-based
-    const rs: number[] = [], cs: number[] = [], vs: number[] = []
+    const rs: number[] = [], cs: number[] = [], vsRe: number[] = [], vsIm: number[] = []
     for (let c = 0; c < m.cols; c++) for (let r = 0; r < m.rows; r++) {
-      if (m.get(r, c) !== 0) { rs.push(r + 1); cs.push(c + 1); vs.push(m.get(r, c)) }
+      const re = m.get(r, c), im = m.getIm(r, c)
+      if (re !== 0 || im !== 0) { rs.push(r + 1); cs.push(c + 1); vsRe.push(re); vsIm.push(im) }
     }
     const data = [
       Value.fromMatrix(new Matrix(rs.length, 1, rs)),
       Value.fromMatrix(new Matrix(cs.length, 1, cs)),
-      Value.fromMatrix(new Matrix(vs.length, 1, vs)),
+      Value.fromMatrix(new Matrix(vsRe.length, 1, vsRe, finalizeImag(vsIm))),
     ]
     return Value.fromCell({ rows: 1, cols: 3, data })
   }
+  // 1-output find: 1-based column-major linear indices
   const idx: number[] = []
-  for (let i = 0; i < m.data.length; i++) if (m.data[i] !== 0) idx.push(i + 1) // 1-indexed
-  return Value.fromMatrix(new Matrix(1, idx.length, idx))
+  let lin = 1
+  for (let c = 0; c < m.cols; c++) {
+    for (let r = 0; r < m.rows; r++, lin++) {
+      if (m.get(r, c) !== 0 || m.getIm(r, c) !== 0) idx.push(lin)
+    }
+  }
+  const isCol = m.cols === 1 && m.rows > 1
+  return Value.fromMatrix(isCol ? new Matrix(idx.length, 1, idx) : new Matrix(1, idx.length, idx))
 })
-reg('not', (a) => applyElem(a[0], v => v === 0 ? 1 : 0))
+reg('not', (a) => {
+  const m = mat(a[0])
+  return Value.fromMatrix(Matrix.logicalFrom(m.rows, m.cols, m.data.map((re, i) => {
+    const im = m.imag ? m.imag[i] : 0
+    return (re === 0 && im === 0) ? 1 : 0
+  })))
+})
 
 // Misc math
 reg('pi', () => Value.fromScalar(Math.PI))
@@ -678,9 +971,34 @@ function parseLineSpec(spec: string): { color?: string, lineStyle?: 'solid' | 'd
   return result
 }
 
+function getActiveAxes(fig: PlotFigure): SubplotCell | PlotFigure {
+  if (fig.activeSubplot !== undefined && fig.subplots && fig.subplots[fig.activeSubplot]) {
+    return fig.subplots[fig.activeSubplot]
+  }
+  return fig
+}
+
+function pushPlotSeries(
+  fig: PlotFigure,
+  s: PlotSeries,
+  xScale: 'linear' | 'log' = 'linear',
+  yScale: 'linear' | 'log' = 'linear',
+): void {
+  const target = getActiveAxes(fig)
+  if (!fig.hold) {
+    target.series = []
+    target.xScale = xScale
+    target.yScale = yScale
+    if (target === fig) delete (fig as any).__heatmapData
+  } else {
+    if (xScale === 'log') target.xScale = 'log'
+    if (yScale === 'log') target.yScale = 'log'
+  }
+  target.series.push(s)
+}
+
 reg('plot', (a, interp) => {
   const fig = interp.getCurrentFigure()
-  if (!fig.hold) fig.series = []
   let x: number[], y: number[], specIdx = -1
   if (a.length >= 2 && a[0].isMatrix() && a[1].isMatrix()) {
     x = [...mat(a[0]).data]; y = [...mat(a[1]).data]; specIdx = 2
@@ -688,135 +1006,168 @@ reg('plot', (a, interp) => {
     y = [...mat(a[0]).data]; x = y.map((_, i) => i + 1); specIdx = 1
   } else { return Value.empty() }
   const spec = specIdx < a.length && a[specIdx].isString() ? parseLineSpec(a[specIdx].string()) : {}
-  fig.series.push({ type: 'line', x, y, ...spec })
+  pushPlotSeries(fig, { type: 'line', x, y, ...spec })
   interp.emitPlot()
   return Value.empty()
 })
 
 reg('scatter', (a, interp) => {
   const fig = interp.getCurrentFigure()
-  if (!fig.hold) fig.series = []
   let x: number[], y: number[]
   if (a.length >= 2) { x = [...mat(a[0]).data]; y = [...mat(a[1]).data] }
   else { y = [...mat(a[0]).data]; x = y.map((_, i) => i + 1) }
   const sz = a.length >= 3 && a[2].isMatrix() ? num(a[2]) : 5
-  fig.series.push({ type: 'scatter', x, y, markerSize: sz })
+  pushPlotSeries(fig, { type: 'scatter', x, y, markerSize: sz })
   interp.emitPlot()
   return Value.empty()
 })
 
 reg('bar', (a, interp) => {
   const fig = interp.getCurrentFigure()
-  if (!fig.hold) fig.series = []
   let x: number[], y: number[]
   if (a.length >= 2 && a[0].isMatrix() && a[1].isMatrix()) { x = [...mat(a[0]).data]; y = [...mat(a[1]).data] }
   else { y = [...mat(a[0]).data]; x = y.map((_, i) => i + 1) }
-  fig.series.push({ type: 'bar', x, y })
+  pushPlotSeries(fig, { type: 'bar', x, y })
   interp.emitPlot()
   return Value.empty()
 })
 
 reg('stem', (a, interp) => {
   const fig = interp.getCurrentFigure()
-  if (!fig.hold) fig.series = []
   let x: number[], y: number[]
   if (a.length >= 2) { x = [...mat(a[0]).data]; y = [...mat(a[1]).data] }
   else { y = [...mat(a[0]).data]; x = y.map((_, i) => i + 1) }
-  fig.series.push({ type: 'stem', x, y })
+  pushPlotSeries(fig, { type: 'stem', x, y })
   interp.emitPlot()
   return Value.empty()
 })
 
 reg('stairs', (a, interp) => {
   const fig = interp.getCurrentFigure()
-  if (!fig.hold) fig.series = []
   let x: number[], y: number[]
   if (a.length >= 2) { x = [...mat(a[0]).data]; y = [...mat(a[1]).data] }
   else { y = [...mat(a[0]).data]; x = y.map((_, i) => i + 1) }
-  fig.series.push({ type: 'stairs', x, y })
+  pushPlotSeries(fig, { type: 'stairs', x, y })
   interp.emitPlot()
   return Value.empty()
 })
 
 reg('area', (a, interp) => {
   const fig = interp.getCurrentFigure()
-  if (!fig.hold) fig.series = []
   let x: number[], y: number[]
   if (a.length >= 2) { x = [...mat(a[0]).data]; y = [...mat(a[1]).data] }
   else { y = [...mat(a[0]).data]; x = y.map((_, i) => i + 1) }
-  fig.series.push({ type: 'area', x, y, fillAlpha: 0.3 })
+  pushPlotSeries(fig, { type: 'area', x, y, fillAlpha: 0.3 })
   interp.emitPlot()
   return Value.empty()
 })
 
 reg('hist', (a, interp) => {
   const fig = interp.getCurrentFigure()
-  if (!fig.hold) fig.series = []
-  const data = [...mat(a[0]).data]
-  const nbins = a.length > 1 ? num(a[1]) : Math.max(5, Math.ceil(Math.sqrt(data.length)))
-  const lo = Math.min(...data), hi = Math.max(...data)
+  const data = [...mat(a[0]).data].filter(Number.isFinite)
+  const nbins = Math.max(1, Math.floor(a.length > 1 ? num(a[1]) : Math.max(5, Math.ceil(Math.sqrt(Math.max(1, data.length))))))
+  let lo = Infinity, hi = -Infinity
+  for (let i = 0; i < data.length; i++) {
+    if (data[i] < lo) lo = data[i]
+    if (data[i] > hi) hi = data[i]
+  }
+  if (!Number.isFinite(lo)) { lo = 0; hi = 1 }
+  else if (lo === hi) { lo -= 0.5; hi += 0.5 }
   const binW = (hi - lo) / nbins || 1
-  const counts = new Array(nbins).fill(0)
-  const centers = new Array(nbins)
+  const counts = new Array<number>(nbins).fill(0)
+  const centers = new Array<number>(nbins)
   for (let i = 0; i < nbins; i++) centers[i] = lo + (i + 0.5) * binW
-  for (const v of data) { let b = Math.floor((v - lo) / binW); if (b >= nbins) b = nbins - 1; if (b < 0) b = 0; counts[b]++ }
-  fig.series.push({ type: 'hist', x: centers, y: counts })
+  for (let i = 0; i < data.length; i++) {
+    let b = Math.floor((data[i] - lo) / binW)
+    if (b >= nbins) b = nbins - 1
+    if (b < 0) b = 0
+    counts[b]++
+  }
+  pushPlotSeries(fig, { type: 'hist', x: centers, y: counts })
   interp.emitPlot()
   return Value.empty()
 })
+reg('histogram', (a, interp) => builtins.get('hist')!(a, interp))
 
 // errorbar(x, y, e) or errorbar(y, e)
 reg('errorbar', (a, interp) => {
-  const fig = interp.getCurrentFigure(); if (!fig.hold) fig.series = []
+  const fig = interp.getCurrentFigure()
   let x: number[], y: number[], e: number[]
   if (a.length >= 3) { x = [...mat(a[0]).data]; y = [...mat(a[1]).data]; e = [...mat(a[2]).data] }
   else { y = [...mat(a[0]).data]; x = y.map((_, i) => i + 1); e = [...mat(a[1]).data] }
-  fig.series.push({ type: 'errorbar', x, y, e })
+  pushPlotSeries(fig, { type: 'errorbar', x, y, e })
   interp.emitPlot()
   return Value.empty()
 })
 
 // quiver(x, y, u, v)
 reg('quiver', (a, interp) => {
-  const fig = interp.getCurrentFigure(); if (!fig.hold) fig.series = []
+  const fig = interp.getCurrentFigure()
   const x = [...mat(a[0]).data], y = [...mat(a[1]).data], u = [...mat(a[2]).data], v = [...mat(a[3]).data]
-  fig.series.push({ type: 'quiver', x, y, u, v })
+  pushPlotSeries(fig, { type: 'quiver', x, y, u, v })
   interp.emitPlot()
   return Value.empty()
 })
 
-// boxplot(data) where data may be matrix (columns as groups)
+// boxplot(data) where data may be vector (single group) or matrix (columns as groups)
 reg('boxplot', (a, interp) => {
-  const fig = interp.getCurrentFigure(); if (!fig.hold) fig.series = []
+  const fig = interp.getCurrentFigure()
   const m = mat(a[0])
-  // pack column-wise groups
   const groups: number[][] = []
-  for (let c = 0; c < m.cols; c++) {
-    const g: number[] = []; for (let r = 0; r < m.rows; r++) g.push(m.get(r, c)); groups.push(g)
+  if (m.rows === 1 && m.cols > 1) {
+    groups.push([...m.data])
+  } else {
+    for (let c = 0; c < m.cols; c++) {
+      const g: number[] = []
+      for (let r = 0; r < m.rows; r++) g.push(m.get(r, c))
+      groups.push(g)
+    }
   }
-  fig.series.push({ type: 'boxplot', x: [], y: [], groups })
+  pushPlotSeries(fig, { type: 'boxplot', x: groups.map((_, i) => i + 1), y: [], groups })
   interp.emitPlot()
   return Value.empty()
 })
 
 // spy(A) sparsity plot (nonzero positions)
 reg('spy', (a, interp) => {
-  const fig = interp.getCurrentFigure(); if (!fig.hold) fig.series = []
+  const fig = interp.getCurrentFigure()
   const m = mat(a[0])
   const xs: number[] = [], ys: number[] = []
-  for (let r = 0; r < m.rows; r++) for (let c = 0; c < m.cols; c++) if (Math.abs(m.get(r, c)) > 0) { xs.push(c + 1); ys.push(r + 1) }
-  fig.series.push({ type: 'scatter', x: xs, y: ys, markerSize: 3 })
+  for (let r = 0; r < m.rows; r++) {
+    for (let c = 0; c < m.cols; c++) {
+      if (m.get(r, c) !== 0 || m.getIm(r, c) !== 0) { xs.push(c + 1); ys.push(r + 1) }
+    }
+  }
+  pushPlotSeries(fig, { type: 'scatter', x: xs, y: ys, markerSize: 3 })
   interp.emitPlot()
   return Value.empty()
 })
 
-reg('title', (a, interp) => { interp.getCurrentFigure().title = a[0].string(); interp.emitPlot(); return Value.empty() })
-reg('xlabel', (a, interp) => { interp.getCurrentFigure().xlabel = a[0].string(); interp.emitPlot(); return Value.empty() })
-reg('ylabel', (a, interp) => { interp.getCurrentFigure().ylabel = a[0].string(); interp.emitPlot(); return Value.empty() })
+reg('title', (a, interp) => {
+  const fig = interp.getCurrentFigure()
+  getActiveAxes(fig).title = a[0].string()
+  interp.emitPlot()
+  return Value.empty()
+})
+reg('xlabel', (a, interp) => {
+  const fig = interp.getCurrentFigure()
+  getActiveAxes(fig).xlabel = a[0].string()
+  interp.emitPlot()
+  return Value.empty()
+})
+reg('ylabel', (a, interp) => {
+  const fig = interp.getCurrentFigure()
+  getActiveAxes(fig).ylabel = a[0].string()
+  interp.emitPlot()
+  return Value.empty()
+})
 reg('legend', (a, interp) => {
-  const fig = interp.getCurrentFigure(); fig.legend = true
-  for (let i = 0; i < a.length && i < fig.series.length; i++) fig.series[i].label = a[i].string()
-  interp.emitPlot(); return Value.empty()
+  const fig = interp.getCurrentFigure()
+  fig.legend = true
+  const axes = getActiveAxes(fig)
+  for (let i = 0; i < a.length && i < axes.series.length; i++) axes.series[i].label = a[i].string()
+  interp.emitPlot()
+  return Value.empty()
 })
 reg('grid', (a, interp) => {
   const fig = interp.getCurrentFigure()
@@ -836,61 +1187,110 @@ reg('figure', (a, interp) => {
   return Value.empty()
 })
 reg('xlim', (a, interp) => {
-  const m = mat(a[0]); interp.getCurrentFigure().xRange = [m.data[0], m.data[1]]; interp.emitPlot(); return Value.empty()
+  const m = mat(a[0])
+  getActiveAxes(interp.getCurrentFigure()).xRange = [m.data[0], m.data[1]]
+  interp.emitPlot()
+  return Value.empty()
 })
 reg('ylim', (a, interp) => {
-  const m = mat(a[0]); interp.getCurrentFigure().yRange = [m.data[0], m.data[1]]; interp.emitPlot(); return Value.empty()
+  const m = mat(a[0])
+  getActiveAxes(interp.getCurrentFigure()).yRange = [m.data[0], m.data[1]]
+  interp.emitPlot()
+  return Value.empty()
 })
 reg('clf', (_, interp) => {
-  const fig = interp.getCurrentFigure(); fig.series = []; fig.title = undefined; fig.xlabel = undefined; fig.ylabel = undefined
-  interp.emitPlot(); return Value.empty()
+  const fig = interp.getCurrentFigure()
+  fig.series = []
+  fig.title = undefined; fig.xlabel = undefined; fig.ylabel = undefined
+  fig.xRange = undefined; fig.yRange = undefined
+  fig.xScale = 'linear'; fig.yScale = 'linear'
+  fig.subplots = undefined; fig.subplotLayout = undefined; fig.activeSubplot = undefined
+  delete (fig as any).__heatmapData
+  delete (fig as any).__annotations
+  interp.emitPlot()
+  return Value.empty()
 })
 reg('close', (_, interp) => {
-  const fig = interp.getCurrentFigure(); fig.series = []; interp.emitPlot(); return Value.empty()
+  const fig = interp.getCurrentFigure()
+  fig.series = []
+  fig.subplots = undefined; fig.subplotLayout = undefined; fig.activeSubplot = undefined
+  interp.emitPlot()
+  return Value.empty()
 })
 
-// Log-scale plots
+// Log-scale plots (store log10 coordinates + xScale/yScale = 'log' so axes format real 10^k powers)
 reg('semilogx', (a, interp) => {
-  const fig = interp.getCurrentFigure(); if (!fig.hold) fig.series = []
-  let x: number[], y: number[]
-  if (a.length >= 2 && a[0].isMatrix() && a[1].isMatrix()) { x = mat(a[0]).data.map(Math.log10); y = [...mat(a[1]).data] }
-  else { y = [...mat(a[0]).data]; x = y.map((_, i) => Math.log10(i + 1)) }
-  fig.series.push({ type: 'line', x, y }); interp.emitPlot(); return Value.empty()
+  const fig = interp.getCurrentFigure()
+  let x: number[], y: number[], specIdx = -1
+  if (a.length >= 2 && a[0].isMatrix() && a[1].isMatrix()) {
+    x = mat(a[0]).data.map(v => v > 0 ? Math.log10(v) : NaN); y = [...mat(a[1]).data]; specIdx = 2
+  } else {
+    y = [...mat(a[0]).data]; x = y.map((_, i) => Math.log10(i + 1)); specIdx = 1
+  }
+  const spec = specIdx < a.length && a[specIdx].isString() ? parseLineSpec(a[specIdx].string()) : {}
+  pushPlotSeries(fig, { type: 'line', x, y, ...spec }, 'log', 'linear')
+  interp.emitPlot()
+  return Value.empty()
 })
 reg('semilogy', (a, interp) => {
-  const fig = interp.getCurrentFigure(); if (!fig.hold) fig.series = []
-  let x: number[], y: number[]
-  if (a.length >= 2) { x = [...mat(a[0]).data]; y = mat(a[1]).data.map(Math.log10) }
-  else { y = mat(a[0]).data.map(Math.log10); x = y.map((_, i) => i + 1) }
-  fig.series.push({ type: 'line', x, y }); interp.emitPlot(); return Value.empty()
+  const fig = interp.getCurrentFigure()
+  let x: number[], y: number[], specIdx = -1
+  if (a.length >= 2 && a[0].isMatrix() && a[1].isMatrix()) {
+    x = [...mat(a[0]).data]; y = mat(a[1]).data.map(v => v > 0 ? Math.log10(v) : NaN); specIdx = 2
+  } else {
+    y = mat(a[0]).data.map(v => v > 0 ? Math.log10(v) : NaN); x = y.map((_, i) => i + 1); specIdx = 1
+  }
+  const spec = specIdx < a.length && a[specIdx].isString() ? parseLineSpec(a[specIdx].string()) : {}
+  pushPlotSeries(fig, { type: 'line', x, y, ...spec }, 'linear', 'log')
+  interp.emitPlot()
+  return Value.empty()
 })
 reg('loglog', (a, interp) => {
-  const fig = interp.getCurrentFigure(); if (!fig.hold) fig.series = []
-  let x: number[], y: number[]
-  if (a.length >= 2) { x = mat(a[0]).data.map(Math.log10); y = mat(a[1]).data.map(Math.log10) }
-  else { y = mat(a[0]).data.map(Math.log10); x = y.map((_, i) => Math.log10(i + 1)) }
-  fig.series.push({ type: 'line', x, y }); interp.emitPlot(); return Value.empty()
+  const fig = interp.getCurrentFigure()
+  let x: number[], y: number[], specIdx = -1
+  if (a.length >= 2 && a[0].isMatrix() && a[1].isMatrix()) {
+    x = mat(a[0]).data.map(v => v > 0 ? Math.log10(v) : NaN)
+    y = mat(a[1]).data.map(v => v > 0 ? Math.log10(v) : NaN)
+    specIdx = 2
+  } else {
+    y = mat(a[0]).data.map(v => v > 0 ? Math.log10(v) : NaN)
+    x = y.map((_, i) => Math.log10(i + 1))
+    specIdx = 1
+  }
+  const spec = specIdx < a.length && a[specIdx].isString() ? parseLineSpec(a[specIdx].string()) : {}
+  pushPlotSeries(fig, { type: 'line', x, y, ...spec }, 'log', 'log')
+  interp.emitPlot()
+  return Value.empty()
 })
 
-// Polar plot (converted to cartesian for rendering)
+// Polar plot (converted to cartesian with polar reference grid flag)
 reg('polar_plot', (a, interp) => {
-  const fig = interp.getCurrentFigure(); if (!fig.hold) fig.series = []
+  if (a.length < 2) throw new RuntimeError('polar requires theta and rho vectors')
+  const fig = interp.getCurrentFigure()
   const theta = mat(a[0]).data, r = mat(a[1]).data
+  if (theta.length !== r.length) throw new RuntimeError('polar: theta and rho must have the same length')
   const x = theta.map((t, i) => r[i] * Math.cos(t))
   const y = theta.map((t, i) => r[i] * Math.sin(t))
-  fig.series.push({ type: 'line', x, y }); interp.emitPlot(); return Value.empty()
+  const spec = a.length >= 3 && a[2].isString() ? parseLineSpec(a[2].string()) : {}
+  pushPlotSeries(fig, { type: 'line', x, y, polar: true, ...spec })
+  interp.emitPlot()
+  return Value.empty()
 })
+reg('polar', (a, interp) => builtins.get('polar_plot')!(a, interp))
+reg('polarplot', (a, interp) => builtins.get('polar_plot')!(a, interp))
 
 // Pie chart
 reg('pie_chart', (a, interp) => {
-  const fig = interp.getCurrentFigure(); fig.series = []
-  const data = mat(a[0]).data
-  const total = data.reduce((s, v) => s + v, 0)
-  // Encode as special bar chart with angular data
-  fig.series.push({ type: 'bar', x: data.map((_, i) => i + 1), y: data.map(v => v / total * 100) })
-  fig.title = fig.title ?? 'Pie Chart'
-  interp.emitPlot(); return Value.empty()
+  if (a.length < 1) throw new RuntimeError('pie requires a numeric vector')
+  const fig = interp.getCurrentFigure()
+  const data = [...mat(a[0]).data].map(v => Math.max(0, Number.isFinite(v) ? v : 0))
+  const axes = getActiveAxes(fig)
+  axes.series = [{ type: 'pie', x: data.map((_, i) => i + 1), y: data }]
+  axes.title = axes.title ?? 'Pie Chart'
+  interp.emitPlot()
+  return Value.empty()
 })
+reg('pie', (a, interp) => builtins.get('pie_chart')!(a, interp))
 
 // Heatmap / imagesc
 reg('imagesc', (a, interp) => {
@@ -1060,7 +1460,10 @@ function parseNumericText(text: string): Value {
     const body = s.slice(1, -1).trim()
     if (!body) return Value.fromMatrix(new Matrix(0, 0))
     const rows = body.split(';').map(row => row.trim().split(/[\s,]+/).filter(Boolean).map(Number))
-    const cols = Math.max(...rows.map(r => r.length))
+    let cols = 0
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].length > cols) cols = rows[i].length
+    }
     const data = new Array(rows.length * cols).fill(0)
     rows.forEach((row, r) => row.forEach((v, c) => { data[r * cols + c] = v }))
     return Value.fromMatrix(new Matrix(rows.length, cols, data))

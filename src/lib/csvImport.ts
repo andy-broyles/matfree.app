@@ -30,7 +30,10 @@ export function csvToAssignment(fileName: string, text: string): CsvAssignment |
     .filter(row => row.some(v => !Number.isNaN(v)))
   if (data.length === 0) return null
   const rows = data.length
-  const cols = Math.max(...data.map(r => r.length))
+  let cols = 0
+  for (let i = 0; i < rows; i++) {
+    if (data[i].length > cols) cols = data[i].length
+  }
   const body = data.map(row => Array.from({ length: cols }, (_, c) => literal(row[c] ?? NaN)).join(',')).join(';')
   const base = fileName.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_]/g, '_')
   const varName = !base ? 'data' : /^[a-zA-Z]/.test(base) ? base : 'x' + base
