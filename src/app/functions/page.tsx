@@ -1,6 +1,8 @@
 import type { Metadata } from 'next'
 import Link from 'next/link'
 import { getAllHelp, getCategories } from '@/engine/help'
+import ThemeToggle from '@/components/ThemeToggle'
+import FunctionsSearchBar from './FunctionsSearchBar'
 import styles from './functions.module.css'
 
 export const metadata: Metadata = {
@@ -37,6 +39,7 @@ export default function FunctionsReferencePage() {
           <Link href="/notebook">Notebook</Link>
           <Link href="/compare/matlab">MATLAB&reg; Compare</Link>
           <Link href="/compare/octave">Octave &amp; FreeMat</Link>
+          <ThemeToggle />
           <Link href="/playground" className={styles.cta}>Open REPL</Link>
         </div>
       </nav>
@@ -54,6 +57,8 @@ export default function FunctionsReferencePage() {
           <code>help(&apos;name&apos;)</code> directly in the terminal.
         </p>
 
+        <FunctionsSearchBar totalCount={all.length} />
+
         <nav className={styles.catBar} aria-label="Function categories">
           {categories.map((cat) => {
             const count = all.filter((f) => f.category === cat).length
@@ -68,7 +73,7 @@ export default function FunctionsReferencePage() {
         {categories.map((cat) => {
           const items = all.filter((f) => f.category === cat)
           return (
-            <section key={cat} id={slugify(cat)} className={styles.catSection}>
+            <section key={cat} id={slugify(cat)} data-cat-section={cat} className={styles.catSection}>
               <div className={styles.catHeader}>
                 <h2>{cat}</h2>
                 <span className={styles.catCount}>{items.length} functions</span>
@@ -76,8 +81,9 @@ export default function FunctionsReferencePage() {
               <div className={styles.fnGrid}>
                 {items.map((fn) => {
                   const sample = fn.examples?.[0] ?? `help('${fn.name}')`
+                  const searchBlob = `${fn.name} ${fn.syntax} ${fn.description} ${fn.category}`.toLowerCase()
                   return (
-                    <article key={fn.name} id={`fn-${fn.name}`} className={styles.fnCard}>
+                    <article key={fn.name} id={`fn-${fn.name}`} data-fn-search={searchBlob} className={styles.fnCard}>
                       <div className={styles.fnTop}>
                         <h3 className={styles.fnName}>{fn.name}</h3>
                         <Link

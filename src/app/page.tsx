@@ -1,4 +1,6 @@
 import Link from 'next/link'
+import HeroLiveDemo from '@/components/HeroLiveDemo'
+import ThemeToggle from '@/components/ThemeToggle'
 import styles from './page.module.css'
 
 const EXAMPLES = [
@@ -21,6 +23,7 @@ export default function Home() {
             <Link href="/notebook">Notebook</Link>
             <Link href="/functions">Functions</Link>
             <Link href="/compare/matlab">Compare</Link>
+            <ThemeToggle />
             <Link href="/playground" className={styles.navCta}>Open Playground</Link>
           </div>
         </div>
@@ -42,6 +45,7 @@ export default function Home() {
             <Link href="/playground" className={styles.ctaPrimary}>Try it now</Link>
             <Link href="/compare/matlab" className={styles.ctaSecondary}>How MatFree compares</Link>
           </div>
+          <HeroLiveDemo />
         </section>
 
         <section className={styles.pitch}>

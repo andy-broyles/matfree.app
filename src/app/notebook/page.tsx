@@ -1,6 +1,7 @@
 'use client'
 
 import { useState, useRef, useCallback, useEffect } from 'react'
+import katex from 'katex'
 import type { PlotFigure, HelpEntry } from '@/engine'
 import PlotCanvas from '@/components/PlotCanvas'
 import Plot3D from '@/components/Plot3D'
@@ -8,7 +9,8 @@ import type { Plot3DData } from '@/components/Plot3D'
 import VariableExplorer from '@/components/VariableExplorer'
 import CommandPalette from '@/components/CommandPalette'
 import MathEquationEditor from '@/components/MathEquationEditor'
-import CodeEditor from '@/components/CodeEditor'
+import CodeEditor, { parseErrorLine } from '@/components/CodeEditor'
+import ThemeToggle from '@/components/ThemeToggle'
 import { getAllNotebooks, saveNotebook, deleteNotebook, loadDraft, saveDraft } from '@/lib/notebookStorage'
 import type { MFNotebook, NotebookDraft, StoredCell } from '@/lib/notebookStorage'
 import { useEngineSession, useElapsedSeconds, hasTextSelection } from '@/lib/useEngineSession'
@@ -385,10 +387,53 @@ export default function NotebookPage() {
   }, [handleSave])
 
   const showBusy = busy && elapsed >= 0.3
+  const [editingMdIds, setEditingMdIds] = useState<Record<string, boolean>>({})
+
+  const exportNotebookFile = useCallback((fmt: 'm' | 'md') => {
+    const safeBase = (notebookName.trim() || 'notebook').replace(/[^a-zA-Z0-9_-]+/g, '_')
+    let body = ''
+    if (fmt === 'm') {
+      body = cells.map((c, idx) => {
+        if (c.type === 'markdown') {
+          const commented = c.content.split('\n').map(l => `%% ${l}`).join('\n')
+          return commented
+        }
+        return `%% Cell ${idx + 1}\n${c.content}`
+      }).join('\n\n') + '\n'
+    } else {
+      body = cells.map(c => {
+        if (c.type === 'markdown') return c.content
+        const outTxt = c.output
+          .filter(o => o.type === 'text' || o.type === 'error')
+          .map(o => o.text ?? '')
+          .join('')
+          .trim()
+        return `\`\`\`matlab\n${c.content}\n\`\`\`${outTxt ? `\n\n\`\`\`\n${outTxt}\n\`\`\`` : ''}`
+      }).join('\n\n') + '\n'
+    }
+    const blob = new Blob([body], { type: 'text/plain;charset=utf-8' })
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = `${safeBase}.${fmt}`
+    a.click()
+  }, [cells, notebookName])
+
+  const runAndPlotInNotebook = useCallback((code: string) => {
+    const lastId = cellsRef.current[cellsRef.current.length - 1]?.id ?? ''
+    const newId = uid()
+    const newCell: Cell = { id: newId, type: 'code', content: code, output: [], status: 'idle' }
+    setCells(prev => {
+      const idx = prev.findIndex(c => c.id === lastId)
+      const next = idx >= 0 ? [...prev.slice(0, idx + 1), newCell, ...prev.slice(idx + 1)] : [...prev, newCell]
+      cellsRef.current = next
+      return next
+    })
+    setTimeout(() => runCell(newId), 20)
+  }, [runCell])
 
   return (
     <div
-      style={{ minHeight: '100vh', background: '#0a0a0f', color: '#e4e4ef' }}
+      style={{ minHeight: '100vh', background: 'var(--bg)', color: 'var(--text)' }}
       onDragOver={e => { e.preventDefault(); setIsDragOver(true) }}
       onDragLeave={() => setIsDragOver(false)}
       onDrop={handleDrop}
@@ -401,39 +446,41 @@ export default function NotebookPage() {
       )}
 
       <header style={{
-        position: 'sticky', top: 0, zIndex: 50, background: '#0a0a0f', borderBottom: '1px solid #1e1e2e',
+        position: 'sticky', top: 0, zIndex: 50, background: 'var(--bg-card)', borderBottom: '1px solid var(--border)',
         padding: '8px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap',
       }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           <a href="/" style={{ textDecoration: 'none', display: 'flex', alignItems: 'center', gap: 8 }}>
             <span style={{ background: 'linear-gradient(135deg, #6366f1, #818cf8)', borderRadius: 8, width: 28, height: 28, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800, fontSize: 14, color: '#fff' }}>M</span>
-            <span style={{ fontWeight: 700, color: '#e4e4ef', fontSize: 15 }}>MatFree</span>
+            <span style={{ fontWeight: 700, color: 'var(--text)', fontSize: 15 }}>MatFree</span>
           </a>
-          <span style={{ color: '#3a3a52', fontSize: 13 }}>Notebook</span>
+          <span style={{ color: 'var(--text-muted)', fontSize: 13 }}>Notebook</span>
           <input
             value={notebookName}
             onChange={e => setNotebookName(e.target.value)}
             aria-label="Notebook name"
-            style={{ background: '#1e1e2e', border: '1px solid #3a3a52', borderRadius: 6, color: '#e4e4ef', padding: '4px 10px', fontSize: 13, width: 140, fontFamily: 'var(--font-mono)' }}
+            style={{ background: 'var(--bg-elevated)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text)', padding: '4px 10px', fontSize: 13, width: 140, fontFamily: 'var(--font-mono)' }}
           />
-          {flashMsg && <span style={{ color: '#22c55e', fontSize: 12 }}>{flashMsg}</span>}
+          {flashMsg && <span style={{ color: 'var(--green)', fontSize: 12 }}>{flashMsg}</span>}
         </div>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
           <button onClick={() => setShowNotebooks(v => !v)} style={hdrBtn}>Notebooks</button>
-          <button onClick={handleSave} style={{ ...hdrBtn, background: '#4f46e5', border: 'none', color: '#fff', fontWeight: 600 }} title="Save to this browser (Ctrl+S)">Save</button>
-          <button onClick={handleShare} style={hdrBtn} title="Copy a link that contains this notebook's code and text (not outputs)">Share</button>
+          <button onClick={handleSave} style={{ ...hdrBtn, background: 'var(--accent)', border: 'none', color: '#fff', fontWeight: 600 }} title="Save to this browser (Ctrl+S)">Save</button>
+          <button onClick={handleShare} style={hdrBtn} title="Copy a link that contains this notebook's code and text">Share</button>
+          <button onClick={() => exportNotebookFile('m')} style={hdrBtn} title="Export notebook as .m script">.m</button>
+          <button onClick={() => exportNotebookFile('md')} style={hdrBtn} title="Export notebook as Markdown">.md</button>
           <button onClick={() => setCmdPaletteOpen(true)} style={hdrBtn}>Search</button>
-          <button onClick={() => setLoadUrlOpen(true)} style={hdrBtn} title="Load CSV from URL">Load URL</button>
+          <button onClick={() => setLoadUrlOpen(true)} style={hdrBtn} title="Load CSV from URL">CSV URL</button>
           <button onClick={() => setShowMathEditor(true)} style={hdrBtn} title="Visual math equation editor">Math</button>
-          <button onClick={clearOutputs} style={hdrBtn} title="Remove all cell outputs (variables are kept)">Clear outputs</button>
+          <button onClick={clearOutputs} style={hdrBtn} title="Remove all cell outputs">Clear Out</button>
           <button onClick={() => setShowVars(v => !v)} style={hdrBtn}>{showVars ? 'Hide Vars' : 'Vars'}</button>
           <a href="/playground" style={{ ...hdrBtn, textDecoration: 'none', display: 'inline-block' }}>Playground</a>
-          <a href="/functions" style={{ ...hdrBtn, textDecoration: 'none', display: 'inline-block' }}>Functions</a>
-          {showBusy && <span style={{ color: '#eab308', fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>Running {elapsed.toFixed(1)}s</span>}
+          <ThemeToggle />
+          {showBusy && <span style={{ color: 'var(--yellow)', fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>Running {elapsed.toFixed(1)}s</span>}
           {busy && canStop ? (
-            <button onClick={stopAll} style={{ ...hdrBtn, background: '#ef4444', border: 'none', color: '#fff', fontWeight: 600 }} title="Stop running code (Ctrl+C)">Stop</button>
+            <button onClick={stopAll} style={{ ...hdrBtn, background: 'var(--red)', border: 'none', color: '#fff', fontWeight: 600 }} title="Stop running code (Ctrl+C)">Stop</button>
           ) : (
-            <button onClick={runAll} disabled={isRunningAll || busy} style={{ ...hdrBtn, background: '#22c55e', border: 'none', color: '#fff', fontWeight: 600 }} title="Clear the workspace and run every code cell from the top">
+            <button onClick={runAll} disabled={isRunningAll || busy} style={{ ...hdrBtn, background: 'var(--green)', border: 'none', color: '#fff', fontWeight: 600 }} title="Clear workspace and run every code cell from top">
               Run All
             </button>
           )}
@@ -507,91 +554,141 @@ export default function NotebookPage() {
       <div style={{ display: 'flex', maxWidth: 1200, margin: '0 auto' }}>
         <div style={{ flex: 1, padding: '24px 20px', maxWidth: showVars ? 720 : 900, minWidth: 0 }}>
           {!ready && (
-            <section style={{ padding: '16px 20px', borderRadius: 8, border: '1px solid #1e1e2e', background: '#0e0e16', color: '#a0a0b8', fontSize: 13, lineHeight: 1.6 }}>
-              <h1 style={{ margin: '0 0 8px', fontSize: 18, color: '#e4e4ef' }}>MatFree Interactive Scientific Notebook</h1>
+            <section style={{ padding: '16px 20px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-card)', color: 'var(--text-muted)', fontSize: 13, lineHeight: 1.6 }}>
+              <h1 style={{ margin: '0 0 8px', fontSize: 18, color: 'var(--text)' }}>MatFree Interactive Scientific Notebook</h1>
               <p style={{ margin: '0 0 8px' }}>
                 Combine executable 1-based matrix code cells, Markdown notes, LaTeX equations, and inline 2D/3D plots in a zero-install browser notebook. Run linear algebra, ODE45 differential equations, FFT signal analysis, and symbolic calculus locally, then share notebooks via URL.
               </p>
               <p style={{ margin: 0 }}>
-                Explore the <a href="/playground" style={{ color: '#818cf8' }}>Playground REPL</a> or browse the <a href="/functions" style={{ color: '#818cf8' }}>200+ built-in functions reference</a>.
+                Explore the <a href="/playground" style={{ color: 'var(--accent-light)' }}>Playground REPL</a> or browse the <a href="/functions" style={{ color: 'var(--accent-light)' }}>200+ built-in functions reference</a>.
               </p>
             </section>
           )}
-          {ready && cells.map((cell, i) => (
-            <div key={cell.id} style={{ marginBottom: 8, borderRadius: 8, border: `1px solid ${cell.status === 'running' ? '#3f3f8f' : '#1e1e2e'}`, background: '#0e0e16' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '4px 10px', background: '#13131d', borderRadius: '8px 8px 0 0', borderBottom: '1px solid #1e1e2e' }}>
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  <span style={{ color: cell.type === 'code' ? '#818cf8' : '#22c55e', fontSize: 10, fontWeight: 700, fontFamily: 'var(--font-mono)', textTransform: 'uppercase', background: cell.type === 'code' ? 'rgba(99,102,241,0.1)' : 'rgba(34,197,94,0.1)', padding: '2px 8px', borderRadius: 4 }}>
-                    {cell.type === 'code' ? `In [${i + 1}]` : 'MD'}
-                  </span>
-                  {cell.type === 'code' && cell.status === 'running' && canStop && (
-                    <button onClick={stopAll} style={{ ...cellBtn, background: '#ef4444' }} title="Stop (Ctrl+C)">Stop</button>
-                  )}
-                  {cell.type === 'code' && cell.status === 'running' && (
-                    <span style={{ color: '#eab308', fontSize: 10, fontVariantNumeric: 'tabular-nums' }}>Running {elapsed.toFixed(1)}s</span>
-                  )}
-                  {cell.type === 'code' && cell.status === 'queued' && (
-                    <span style={{ color: '#8888a0', fontSize: 10 }}>Queued</span>
-                  )}
-                  {cell.type === 'code' && cell.status === 'idle' && (
-                    <button onClick={() => runCell(cell.id)} style={cellBtn}>Run</button>
-                  )}
+          {ready && cells.map((cell, i) => {
+            const cellErr = cell.output.find(o => o.type === 'error')?.text
+            const isMdEditing = editingMdIds[cell.id] || !cell.content.trim()
+            return (
+              <div key={cell.id} style={{ marginBottom: 10, borderRadius: 8, border: `1px solid ${cell.status === 'running' ? 'var(--accent)' : 'var(--border)'}`, background: 'var(--bg-card)', overflow: 'hidden' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '5px 10px', background: 'var(--bg-elevated)', borderBottom: '1px solid var(--border)' }}>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    <span style={{ color: cell.type === 'code' ? 'var(--accent-light)' : 'var(--green)', fontSize: 10, fontWeight: 700, fontFamily: 'var(--font-mono)', textTransform: 'uppercase', background: cell.type === 'code' ? 'var(--accent-glow)' : 'rgba(34,197,94,0.12)', padding: '2px 8px', borderRadius: 4 }}>
+                      {cell.type === 'code' ? `In [${i + 1}]` : 'Markdown'}
+                    </span>
+                    {cell.type === 'code' && cell.status === 'running' && canStop && (
+                      <button onClick={stopAll} style={{ ...cellBtn, background: 'var(--red)' }} title="Stop (Ctrl+C)">Stop</button>
+                    )}
+                    {cell.type === 'code' && cell.status === 'running' && (
+                      <span style={{ color: 'var(--yellow)', fontSize: 10, fontVariantNumeric: 'tabular-nums' }}>Running {elapsed.toFixed(1)}s</span>
+                    )}
+                    {cell.type === 'code' && cell.status === 'queued' && (
+                      <span style={{ color: 'var(--text-muted)', fontSize: 10 }}>Queued</span>
+                    )}
+                    {cell.type === 'code' && cell.status === 'idle' && (
+                      <button onClick={() => runCell(cell.id)} style={cellBtn}>Run &#9654;</button>
+                    )}
+                    {cell.type === 'markdown' && cell.content.trim() && (
+                      <button
+                        onClick={() => setEditingMdIds(prev => ({ ...prev, [cell.id]: !prev[cell.id] }))}
+                        style={tbBtn}
+                      >
+                        {isMdEditing ? 'Done' : 'Edit'}
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button onClick={() => moveCell(cell.id, -1)} style={tbBtn} title="Move up">↑</button>
+                    <button onClick={() => moveCell(cell.id, 1)} style={tbBtn} title="Move down">↓</button>
+                    <button onClick={() => addCell(cell.id, 'code')} style={tbBtn} title="Insert code cell below">+Code</button>
+                    <button onClick={() => addCell(cell.id, 'markdown')} style={tbBtn} title="Insert markdown cell below">+MD</button>
+                    <button onClick={() => deleteCell(cell.id)} style={{ ...tbBtn, color: 'var(--red)' }} title="Delete cell">×</button>
+                  </div>
                 </div>
-                <div style={{ display: 'flex', gap: 4 }}>
-                  <button onClick={() => moveCell(cell.id, -1)} style={tbBtn} title="Move up">↑</button>
-                  <button onClick={() => moveCell(cell.id, 1)} style={tbBtn} title="Move down">↓</button>
-                  <button onClick={() => addCell(cell.id, 'code')} style={tbBtn} title="Add code cell">+Code</button>
-                  <button onClick={() => addCell(cell.id, 'markdown')} style={tbBtn} title="Add markdown cell">+MD</button>
-                  <button onClick={() => deleteCell(cell.id)} style={{ ...tbBtn, color: '#ef4444' }} title="Delete cell">×</button>
-                </div>
-              </div>
-              {cell.type === 'code' ? (
-                <CodeEditor
-                  value={cell.content}
-                  onChange={v => updateCell(cell.id, v)}
-                  onKeyDown={e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); runCell(cell.id) } }}
-                  autoHeight
-                  minHeight={72}
-                  placeholder="Enter code... (Ctrl+Enter to run)"
-                />
-              ) : (
-                <div>
-                  <textarea
+                {cell.type === 'code' ? (
+                  <CodeEditor
                     value={cell.content}
-                    onChange={e => updateCell(cell.id, e.target.value)}
-                    spellCheck={false}
-                    style={{
-                      width: '100%', minHeight: 40, background: '#0e0e16', color: '#c4c4d8', border: 'none',
-                      padding: '12px 14px', fontSize: 13, fontFamily: 'var(--font-sans, sans-serif)', resize: 'vertical',
-                      outline: 'none', lineHeight: 1.6, boxSizing: 'border-box',
-                    }}
-                    placeholder="Markdown content..."
+                    onChange={v => updateCell(cell.id, v)}
+                    onKeyDown={e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); runCell(cell.id) } }}
+                    autoHeight
+                    minHeight={72}
+                    placeholder="Enter code... (Ctrl+Enter to run)"
+                    errorLine={parseErrorLine(cellErr)}
                   />
-                  {cell.content && (
-                    <div style={{ padding: '8px 14px', borderTop: '1px solid #1e1e2e', color: '#a0a0b8', fontSize: 14, lineHeight: 1.7 }}
-                      dangerouslySetInnerHTML={{ __html: simpleMarkdown(cell.content) }} />
-                  )}
-                </div>
-              )}
-              {cell.output.length > 0 && (
-                <div style={{ borderTop: '1px solid #1e1e2e', padding: '8px 14px', background: '#0a0a0f' }}>
-                  {cell.output.map((out, j) => {
-                    if (out.type === 'plot' && out.figure) return <div key={j} style={{ margin: '4px 0' }}><PlotCanvas figure={out.figure} /></div>
-                    if (out.type === 'plot3d' && out.plot3d) return <div key={j} style={{ margin: '4px 0' }}><Plot3D data={out.plot3d} /></div>
-                    if (out.type === 'latex' && out.html) return <div key={j} style={{ margin: '8px 0', padding: '8px 12px', background: '#13131d', borderRadius: 6, overflow: 'auto' }} dangerouslySetInnerHTML={{ __html: out.html }} />
-                    if (out.type === 'audio' && out.audioSrc) return <div key={j} style={{ margin: '4px 0' }}><audio controls src={out.audioSrc} style={{ height: 28 }} /></div>
-                    if (out.type === 'error') return <div key={j} style={{ color: '#ef4444', fontSize: 13, fontFamily: 'var(--font-mono)', whiteSpace: 'pre-wrap' }}>{out.text}</div>
-                    return <div key={j} style={{ color: '#a0a0b8', fontSize: 13, fontFamily: 'var(--font-mono)', whiteSpace: 'pre-wrap' }}>{out.text}</div>
-                  })}
-                </div>
-              )}
+                ) : isMdEditing ? (
+                  <div>
+                    <textarea
+                      value={cell.content}
+                      onChange={e => updateCell(cell.id, e.target.value)}
+                      onKeyDown={e => {
+                        if ((e.key === 'Enter' && (e.ctrlKey || e.metaKey)) || e.key === 'Escape') {
+                          if (cell.content.trim()) {
+                            e.preventDefault()
+                            setEditingMdIds(prev => ({ ...prev, [cell.id]: false }))
+                          }
+                        }
+                      }}
+                      spellCheck={false}
+                      style={{
+                        width: '100%', minHeight: 68, background: 'var(--terminal-bg)', color: 'var(--text)', border: 'none',
+                        padding: '12px 14px', fontSize: 13, fontFamily: 'var(--font-sans, sans-serif)', resize: 'vertical',
+                        outline: 'none', lineHeight: 1.6, boxSizing: 'border-box',
+                      }}
+                      placeholder="Write Markdown + LaTeX ($x^2$ or $$\int_0^\pi \sin(x)dx$$)… Press Ctrl+Enter to render"
+                    />
+                    {cell.content.trim() && (
+                      <div style={{ padding: '10px 14px', borderTop: '1px solid var(--border)', color: 'var(--text)', fontSize: 14, lineHeight: 1.7 }}
+                        dangerouslySetInnerHTML={{ __html: renderMarkdownWithLatex(cell.content) }} />
+                    )}
+                  </div>
+                ) : (
+                  <div
+                    onClick={() => setEditingMdIds(prev => ({ ...prev, [cell.id]: true }))}
+                    title="Click to edit Markdown"
+                    style={{ padding: '12px 16px', color: 'var(--text)', fontSize: 14, lineHeight: 1.7, cursor: 'text' }}
+                    dangerouslySetInnerHTML={{ __html: renderMarkdownWithLatex(cell.content) }}
+                  />
+                )}
+                {cell.output.length > 0 && (
+                  <div style={{ borderTop: '1px solid var(--border)', padding: '8px 14px', background: 'var(--terminal-bg)' }}>
+                    {cell.output.map((out, j) => {
+                      if (out.type === 'plot' && out.figure) return <div key={j} style={{ margin: '4px 0' }}><PlotCanvas figure={out.figure} /></div>
+                      if (out.type === 'plot3d' && out.plot3d) return <div key={j} style={{ margin: '4px 0' }}><Plot3D data={out.plot3d} /></div>
+                      if (out.type === 'latex' && out.html) return <div key={j} style={{ margin: '8px 0', padding: '8px 12px', background: 'var(--bg-elevated)', borderRadius: 6, overflow: 'auto' }} dangerouslySetInnerHTML={{ __html: out.html }} />
+                      if (out.type === 'audio' && out.audioSrc) return <div key={j} style={{ margin: '4px 0' }}><audio controls src={out.audioSrc} style={{ height: 28 }} /></div>
+                      if (out.type === 'error') return <div key={j} style={{ color: 'var(--red)', fontSize: 13, fontFamily: 'var(--font-mono)', whiteSpace: 'pre-wrap' }}>{out.text}</div>
+                      return <div key={j} style={{ color: 'var(--terminal-text)', fontSize: 13, fontFamily: 'var(--font-mono)', whiteSpace: 'pre-wrap' }}>{out.text}</div>
+                    })}
+                  </div>
+                )}
+              </div>
+            )
+          })}
+          {ready && (
+            <div style={{ display: 'flex', justifyContent: 'center', gap: 10, padding: '12px 0 32px' }}>
+              <button
+                type="button"
+                onClick={() => addCell(cells[cells.length - 1]?.id ?? '', 'code')}
+                style={hdrBtn}
+              >
+                + Add Code Cell
+              </button>
+              <button
+                type="button"
+                onClick={() => addCell(cells[cells.length - 1]?.id ?? '', 'markdown')}
+                style={hdrBtn}
+              >
+                + Add Markdown / LaTeX Cell
+              </button>
             </div>
-          ))}
+          )}
         </div>
         {showVars && (
-          <aside style={{ width: 240, borderLeft: '1px solid #1e1e2e', padding: 12, background: '#0a0a0f', flexShrink: 0 }}>
-            <h3 style={{ margin: '0 0 8px', fontSize: 13 }}>Workspace</h3>
-            <VariableExplorer vars={vars} />
+          <aside style={{ width: 260, borderLeft: '1px solid var(--border)', padding: 12, background: 'var(--bg-card)', flexShrink: 0 }}>
+            <h3 style={{ margin: '0 0 8px', fontSize: 12, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--text-muted)' }}>Workspace</h3>
+            <VariableExplorer
+              vars={vars}
+              onInspect={(name) => runAndPlotInNotebook(`disp(${name})`)}
+              onPlot={(code) => runAndPlotInNotebook(code)}
+            />
           </aside>
         )}
       </div>
@@ -600,29 +697,44 @@ export default function NotebookPage() {
 }
 
 const hdrBtn: React.CSSProperties = {
-  background: '#1e1e2e', border: '1px solid #3a3a52', color: '#a0a0b8', padding: '6px 12px', borderRadius: 6, fontSize: 12, cursor: 'pointer',
+  background: 'var(--bg-elevated)', border: '1px solid var(--border)', color: 'var(--text-muted)', padding: '6px 11px', borderRadius: 6, fontSize: 12, cursor: 'pointer',
 }
 
 const tbBtn: React.CSSProperties = {
-  background: 'none', border: 'none', color: '#666680', cursor: 'pointer', fontSize: 11, padding: '2px 6px',
+  background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: 11, padding: '2px 6px',
 }
 
 const cellBtn: React.CSSProperties = {
-  background: '#22c55e', border: 'none', color: '#fff', padding: '2px 10px', borderRadius: 4, fontSize: 10, cursor: 'pointer', fontWeight: 600,
+  background: 'var(--green)', border: 'none', color: '#fff', padding: '2px 10px', borderRadius: 4, fontSize: 10, cursor: 'pointer', fontWeight: 600,
 }
 
 function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 }
 
-function simpleMarkdown(md: string): string {
-  let html = escapeHtml(md)
-  html = html.replace(/^### (.+)$/gm, '<h3 style="margin:8px 0;font-size:16px">$1</h3>')
-  html = html.replace(/^## (.+)$/gm, '<h2 style="margin:8px 0;font-size:20px">$1</h2>')
-  html = html.replace(/^# (.+)$/gm, '<h1 style="margin:8px 0;font-size:24px;color:#e4e4ef">$1</h1>')
+function renderMarkdownWithLatex(md: string): string {
+  const mathBlocks: string[] = []
+  const stash = (tex: string, displayMode: boolean) => {
+    const id = `@@MATH_${mathBlocks.length}@@`
+    try {
+      mathBlocks.push(katex.renderToString(tex, { throwOnError: false, displayMode }))
+    } catch {
+      mathBlocks.push(escapeHtml(tex))
+    }
+    return id
+  }
+
+  let src = md.replace(/\$\$([\s\S]+?)\$\$/g, (_, tex) => stash(tex.trim(), true))
+  src = src.replace(/\$([^\n$]+?)\$/g, (_, tex) => stash(tex.trim(), false))
+
+  let html = escapeHtml(src)
+  html = html.replace(/^### (.+)$/gm, '<h3 style="margin:8px 0;font-size:16px;color:var(--text)">$1</h3>')
+  html = html.replace(/^## (.+)$/gm, '<h2 style="margin:8px 0;font-size:20px;color:var(--text)">$1</h3>')
+  html = html.replace(/^# (.+)$/gm, '<h1 style="margin:8px 0;font-size:24px;color:var(--text)">$1</h1>')
   html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
   html = html.replace(/\*(.+?)\*/g, '<em>$1</em>')
-  html = html.replace(/`(.+?)`/g, '<code style="background:#1e1e2e;padding:2px 6px;border-radius:4px;font-size:12px">$1</code>')
+  html = html.replace(/`(.+?)`/g, '<code style="background:var(--bg-elevated);padding:2px 6px;border-radius:4px;font-size:12px;font-family:var(--font-mono)">$1</code>')
   html = html.replace(/\n/g, '<br/>')
+  html = html.replace(/@@MATH_(\d+)@@/g, (_, idx) => mathBlocks[Number(idx)] ?? '')
   return html
 }
