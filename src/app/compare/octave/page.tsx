@@ -1,5 +1,6 @@
 import type { Metadata } from 'next'
 import Link from 'next/link'
+import ThemeToggle from '@/components/ThemeToggle'
 import styles from '../matlab/compare.module.css'
 
 const FAQS: { q: string; a: string }[] = [
@@ -91,6 +92,7 @@ export default function CompareOctaveFreeMatPage() {
           <Link href="/notebook">Notebook</Link>
           <Link href="/functions">Functions</Link>
           <Link href="/compare/matlab">MATLAB&reg; Compare</Link>
+          <ThemeToggle />
           <Link href="/playground" className={styles.cta}>Open App</Link>
         </div>
       </nav>

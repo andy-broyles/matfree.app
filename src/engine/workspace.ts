@@ -14,6 +14,10 @@ export interface VarSummary {
   typeLabel: string
   size: string
   preview: string
+  rows?: number
+  cols?: number
+  stats?: { min: string; max: string; mean: string }
+  grid?: { rows: number; cols: number; truncated: boolean; cells: string[][] }
 }
 
 const DEFAULT_CONSTANTS: Record<string, [number, number]> = {
@@ -62,7 +66,54 @@ export function summarizeValue(name: string, v: Value): VarSummary {
         : (m.imag ? fmtComplex(m.data[0], m.imag[0]) : String(m.data[0]))
     } else if (n <= 6) preview = `[${Array.from({ length: n }, (_, k) => fmtEl(k)).join(', ')}]`
     else preview = `[${Array.from({ length: 4 }, (_, k) => fmtEl(k)).join(', ')}, ...]`
-    return { name, typeLabel, size: `${m.rows}x${m.cols}`, preview }
+
+    let stats: VarSummary['stats']
+    if (n > 1 && !m.logical && !m.imag) {
+      let minV = Infinity
+      let maxV = -Infinity
+      let sumV = 0
+      let countFinite = 0
+      for (let k = 0; k < n; k++) {
+        const val = m.data[k]
+        if (Number.isFinite(val)) {
+          if (val < minV) minV = val
+          if (val > maxV) maxV = val
+          sumV += val
+          countFinite++
+        }
+      }
+      if (countFinite > 0) {
+        stats = {
+          min: fmtShort(minV),
+          max: fmtShort(maxV),
+          mean: fmtShort(sumV / countFinite),
+        }
+      }
+    }
+
+    const maxGridDim = 40
+    const gRows = Math.min(m.rows, maxGridDim)
+    const gCols = Math.min(m.cols, maxGridDim)
+    const cells: string[][] = []
+    for (let r = 0; r < gRows; r++) {
+      const rowArr: string[] = []
+      for (let c = 0; c < gCols; c++) {
+        const idx = r * m.cols + c
+        rowArr.push(fmtEl(idx))
+      }
+      cells.push(rowArr)
+    }
+
+    return {
+      name,
+      typeLabel,
+      size: `${m.rows}x${m.cols}`,
+      preview,
+      rows: m.rows,
+      cols: m.cols,
+      stats,
+      grid: n > 0 ? { rows: m.rows, cols: m.cols, truncated: m.rows > maxGridDim || m.cols > maxGridDim, cells } : undefined,
+    }
   }
   if (v.isString()) {
     const raw = v.string()

@@ -14,8 +14,40 @@
   --terminal-bg: #0c0c14;
   --terminal-text: #c8c8dc;
   --prompt: #6366f1;
+  --gutter-bg: #0e0e16;
+  --gutter-text: #4b4b66;
+  --tok-comment: #6a9955;
+  --tok-string: #ce9178;
+  --tok-number: #b5cea8;
+  --tok-keyword: #c586c0;
+  --tok-builtin: #4fc1ff;
   --font-mono: 'JetBrains Mono', 'Fira Code', 'SF Mono', 'Cascadia Code', monospace;
   --font-sans: 'Source Sans 3', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+[data-theme='light'] {
+  --bg: #f8fafc;
+  --bg-card: #ffffff;
+  --bg-elevated: #f1f5f9;
+  --border: #cbd5e1;
+  --text: #0f172a;
+  --text-muted: #475569;
+  --accent: #4f46e5;
+  --accent-light: #4338ca;
+  --accent-glow: rgba(79, 70, 229, 0.12);
+  --green: #16a34a;
+  --red: #dc2626;
+  --yellow: #ca8a04;
+  --terminal-bg: #ffffff;
+  --terminal-text: #1e293b;
+  --prompt: #4f46e5;
+  --gutter-bg: #f1f5f9;
+  --gutter-text: #94a3b8;
+  --tok-comment: #15803d;
+  --tok-string: #b45309;
+  --tok-number: #0369a1;
+  --tok-keyword: #7e22ce;
+  --tok-builtin: #1d4ed8;
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }

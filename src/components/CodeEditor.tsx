@@ -1,7 +1,7 @@
 'use client'
 
 import { useMemo, useRef, useCallback, useState, useEffect, type KeyboardEvent, type CSSProperties } from 'react'
-import { allBuiltinNames } from '@/engine'
+import { allBuiltinNames, getHelp, type HelpEntry } from '@/engine'
 import styles from './CodeEditor.module.css'
 
 const KEYWORDS = new Set([
@@ -18,7 +18,39 @@ function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
-/** Lightweight MATLAB-style highlighter for the script editor. */
+/** Find the innermost unclosed function call `fn(` before `cursor`. */
+export function findEnclosingFunctionHelp(code: string, cursor: number): HelpEntry | undefined {
+  let depth = 0
+  for (let i = Math.min(cursor - 1, code.length - 1); i >= 0; i--) {
+    const ch = code[i]
+    if (ch === '\n') break
+    if (ch === ')' || ch === ']' || ch === '}') depth++
+    else if (ch === '(') {
+      if (depth === 0) {
+        let end = i
+        while (end > 0 && /\s/.test(code[end - 1])) end--
+        let start = end
+        while (start > 0 && /\w/.test(code[start - 1])) start--
+        const name = code.slice(start, end)
+        if (name) return getHelp(name.toLowerCase()) ?? getHelp(name)
+        return undefined
+      }
+      depth--
+    }
+  }
+  return undefined
+}
+
+/** Extract a 1-based line number from an engine error message if present. */
+export function parseErrorLine(errorText: string | null | undefined): number | null {
+  if (!errorText) return null
+  const m = errorText.match(/\bline\s+(\d+)\b/i)
+  if (!m) return null
+  const n = parseInt(m[1], 10)
+  return Number.isFinite(n) && n >= 1 ? n : null
+}
+
+/** Lightweight syntax highlighter for 1-based matrix scripts. */
 export function highlightMatlab(code: string): string {
   let out = ''
   let i = 0
@@ -93,6 +125,8 @@ interface Props {
   /** Grow with content (notebook cells). Default fills parent. */
   autoHeight?: boolean
   minHeight?: number
+  showLineNumbers?: boolean
+  errorLine?: number | null
 }
 
 export default function CodeEditor({
@@ -104,15 +138,33 @@ export default function CodeEditor({
   style,
   autoHeight = false,
   minHeight = 120,
+  showLineNumbers = true,
+  errorLine = null,
 }: Props) {
   const taRef = useRef<HTMLTextAreaElement>(null)
   const preRef = useRef<HTMLPreElement>(null)
+  const gutterRef = useRef<HTMLDivElement>(null)
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [findIdx, setFindIdx] = useState(0)
+  const [cursorPos, setCursorPos] = useState(0)
+  const [focused, setFocused] = useState(false)
+
   const html = useMemo(() => highlightMatlab(value), [value])
   const lineCount = Math.max(1, value.split('\n').length)
-  const autoH = autoHeight ? Math.max(minHeight, lineCount * 20.8 + 24) : undefined
+  const autoH = autoHeight ? Math.max(minHeight, lineCount * 20.8 + 26) : undefined
+
+  const activeLine = useMemo(() => {
+    const upto = value.slice(0, Math.min(cursorPos, value.length))
+    let lines = 1
+    for (let i = 0; i < upto.length; i++) if (upto[i] === '\n') lines++
+    return lines
+  }, [value, cursorPos])
+
+  const sigHelp = useMemo(
+    () => (focused ? findEnclosingFunctionHelp(value, cursorPos) : undefined),
+    [focused, value, cursorPos],
+  )
 
   const syncScroll = useCallback(() => {
     const ta = taRef.current
@@ -120,6 +172,11 @@ export default function CodeEditor({
     if (!ta || !pre) return
     pre.scrollTop = ta.scrollTop
     pre.scrollLeft = ta.scrollLeft
+    if (gutterRef.current) gutterRef.current.scrollTop = ta.scrollTop
+  }, [])
+
+  const updateCursor = useCallback(() => {
+    if (taRef.current) setCursorPos(taRef.current.selectionStart ?? 0)
   }, [])
 
   const setSelection = (start: number, end: number) => {
@@ -128,6 +185,7 @@ export default function CodeEditor({
     requestAnimationFrame(() => {
       ta.focus()
       ta.setSelectionRange(start, end)
+      setCursorPos(start)
       syncScroll()
     })
   }
@@ -154,7 +212,7 @@ export default function CodeEditor({
     const next = (findIdx + dir + hits.length * 10) % hits.length
     setFindIdx(next)
     setSelection(hits[next], hits[next] + findQuery.length)
-  }, [findMatches, findIdx, findQuery])
+  }, [findMatches, findIdx, findQuery]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!findOpen || !findQuery) return
@@ -228,7 +286,6 @@ export default function CodeEditor({
     // Auto-close brackets / quotes
     if (!e.ctrlKey && !e.metaKey && !e.altKey && PAIR[e.key] && start === end) {
       const close = PAIR[e.key]
-      // Don't double-insert closing quote if next char is already that quote
       if (e.key === "'" && value[start] === "'") {
         e.preventDefault()
         setSelection(start + 1, start + 1)
@@ -236,10 +293,9 @@ export default function CodeEditor({
       }
       if (e.key !== "'" || /[\s([{=,;]$/.test(value.slice(Math.max(0, start - 1), start)) || start === 0) {
         e.preventDefault()
-        const next = value.slice(0, start) + e.key + (start === end ? close : '') + value.slice(end)
-        onChange(start === end ? next : value.slice(0, start) + e.key + value.slice(start, end) + close + value.slice(end))
-        if (start === end) setSelection(start + 1, start + 1)
-        else setSelection(start + 1, end + 1)
+        const next = value.slice(0, start) + e.key + close + value.slice(end)
+        onChange(next)
+        setSelection(start + 1, start + 1)
         return
       }
     }
@@ -259,44 +315,74 @@ export default function CodeEditor({
       className={`${styles.wrap} ${autoHeight ? styles.autoHeight : ''} ${className ?? ''}`}
       style={{ ...style, ...(autoH ? { height: autoH, minHeight } : {}) }}
     >
-      {findOpen && (
-        <div className={styles.findBar}>
-          <input
-            autoFocus
-            className={styles.findInput}
-            value={findQuery}
-            placeholder="Find…"
-            onChange={e => { setFindQuery(e.target.value); setFindIdx(0) }}
-            onKeyDown={e => {
-              if (e.key === 'Enter') { e.preventDefault(); jumpFind(e.shiftKey ? -1 : 1) }
-              if (e.key === 'Escape') { setFindOpen(false); taRef.current?.focus() }
-            }}
-          />
-          <span className={styles.findCount}>
-            {findQuery ? `${findMatches().length ? findIdx + 1 : 0}/${findMatches().length}` : ''}
-          </span>
-          <button type="button" className={styles.findBtn} onClick={() => jumpFind(-1)}>↑</button>
-          <button type="button" className={styles.findBtn} onClick={() => jumpFind(1)}>↓</button>
-          <button type="button" className={styles.findBtn} onClick={() => setFindOpen(false)}>×</button>
+      {showLineNumbers && (
+        <div ref={gutterRef} className={styles.gutter} aria-hidden>
+          {Array.from({ length: lineCount }, (_, idx) => {
+            const ln = idx + 1
+            const isErr = errorLine === ln
+            const isAct = focused && activeLine === ln
+            return (
+              <div
+                key={ln}
+                className={`${styles.gutterLine} ${isErr ? styles.gutterError : isAct ? styles.gutterActive : ''}`}
+                title={isErr ? `Error on line ${ln}` : undefined}
+              >
+                {isErr ? `!${ln}` : ln}
+              </div>
+            )
+          })}
         </div>
       )}
-      <pre
-        ref={preRef}
-        aria-hidden
-        className={styles.highlight}
-        dangerouslySetInnerHTML={{ __html: html + '\n' }}
-      />
-      <textarea
-        ref={taRef}
-        className={styles.input}
-        value={value}
-        onChange={e => onChange(e.target.value)}
-        onKeyDown={handleKeyDown}
-        onScroll={syncScroll}
-        spellCheck={false}
-        placeholder={placeholder}
-        aria-label="Script editor"
-      />
+      <div className={styles.editorPane}>
+        {findOpen && (
+          <div className={styles.findBar}>
+            <input
+              autoFocus
+              className={styles.findInput}
+              value={findQuery}
+              placeholder="Find…"
+              onChange={e => { setFindQuery(e.target.value); setFindIdx(0) }}
+              onKeyDown={e => {
+                if (e.key === 'Enter') { e.preventDefault(); jumpFind(e.shiftKey ? -1 : 1) }
+                if (e.key === 'Escape') { setFindOpen(false); taRef.current?.focus() }
+              }}
+            />
+            <span className={styles.findCount}>
+              {findQuery ? `${findMatches().length ? findIdx + 1 : 0}/${findMatches().length}` : ''}
+            </span>
+            <button type="button" className={styles.findBtn} onClick={() => jumpFind(-1)}>↑</button>
+            <button type="button" className={styles.findBtn} onClick={() => jumpFind(1)}>↓</button>
+            <button type="button" className={styles.findBtn} onClick={() => setFindOpen(false)}>×</button>
+          </div>
+        )}
+        <pre
+          ref={preRef}
+          aria-hidden
+          className={styles.highlight}
+          dangerouslySetInnerHTML={{ __html: html + '\n' }}
+        />
+        <textarea
+          ref={taRef}
+          className={styles.input}
+          value={value}
+          onChange={e => { onChange(e.target.value); setCursorPos(e.target.selectionStart ?? 0) }}
+          onKeyDown={handleKeyDown}
+          onKeyUp={updateCursor}
+          onClick={updateCursor}
+          onFocus={() => { setFocused(true); updateCursor() }}
+          onBlur={() => setFocused(false)}
+          onScroll={syncScroll}
+          spellCheck={false}
+          placeholder={placeholder}
+          aria-label="Script editor"
+        />
+        {sigHelp && (
+          <div className={styles.sigHint}>
+            <span className={styles.sigSyntax}>{sigHelp.syntax}</span>
+            <span>— {sigHelp.description}</span>
+          </div>
+        )}
+      </div>
     </div>
   )
 }

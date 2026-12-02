@@ -10,10 +10,11 @@ import type { Plot3DData } from '@/components/Plot3D'
 import VariableExplorer from '@/components/VariableExplorer'
 import CommandPalette from '@/components/CommandPalette'
 import Autocomplete, { getAutocompleteSuggestions } from '@/components/Autocomplete'
-import CodeEditor from '@/components/CodeEditor'
+import CodeEditor, { findEnclosingFunctionHelp, parseErrorLine } from '@/components/CodeEditor'
 import FileTree from '@/components/FileTree'
 import type { MFFile } from '@/components/FileTree'
 import MathEquationEditor from '@/components/MathEquationEditor'
+import ThemeToggle from '@/components/ThemeToggle'
 import { toPython, toJulia } from '@/engine/transpiler'
 import { useEngineSession, useElapsedSeconds, hasTextSelection } from '@/lib/useEngineSession'
 import type { RunResult } from '@/lib/engineSession'
@@ -147,6 +148,11 @@ function PlaygroundInner() {
   const [loadUrlVar, setLoadUrlVar] = useState('data')
   const [showMathEditor, setShowMathEditor] = useState(false)
   const [mathExpr, setMathExpr] = useState('')
+  const [showToolsMenu, setShowToolsMenu] = useState(false)
+  const [editorHeightPct, setEditorHeightPct] = useState(44)
+  const [editorErrorLine, setEditorErrorLine] = useState<number | null>(null)
+  const mainAreaRef = useRef<HTMLDivElement>(null)
+  const uploadInputRef = useRef<HTMLInputElement>(null)
 
   const { busy, busySince, vars, canStop, run, stop, reset } = useEngineSession()
   const elapsed = useElapsedSeconds(busySince)
@@ -209,8 +215,15 @@ function PlaygroundInner() {
       onOutput: texts => pushItems(texts.map(toOutputItem)),
       onPlot: figure => setItems(prev => upsertPlot(prev, figure, 'plot')),
     }, opts.strings).then(result => {
-      if (result.status === 'error') pushItems([{ type: 'error', text: result.error + '\n' }])
-      else if (result.status === 'stopped' && result.reason === 'stop' && started) pushItems([{ type: 'info', text: stoppedMessage(result.workspaceCleared) }])
+      if (result.status === 'error') {
+        pushItems([{ type: 'error', text: result.error + '\n' }])
+        setEditorErrorLine(parseErrorLine(result.error))
+      } else {
+        setEditorErrorLine(null)
+        if (result.status === 'stopped' && result.reason === 'stop' && started) {
+          pushItems([{ type: 'info', text: stoppedMessage(result.workspaceCleared) }])
+        }
+      }
       return result
     })
   }, [run, pushItems])
@@ -349,14 +362,88 @@ function PlaygroundInner() {
 
   const handleExampleClick = useCallback((code: string) => {
     setShowExamples(false)
+    setEditorErrorLine(null)
     if (isEditorMode) setEditorCode(code); else executeCode(code)
   }, [isEditorMode, executeCode])
 
+  const startSplitResize = useCallback((e: React.MouseEvent) => {
+    e.preventDefault()
+    const onMove = (ev: MouseEvent) => {
+      const box = mainAreaRef.current?.getBoundingClientRect()
+      if (!box || box.height < 120) return
+      const pct = ((ev.clientY - box.top) / box.height) * 100
+      setEditorHeightPct(Math.max(20, Math.min(76, pct)))
+    }
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }, [])
+
+  const downloadScript = useCallback(() => {
+    const code = sourceCode().trim()
+    if (!code) return
+    const blob = new Blob([code + '\n'], { type: 'text/plain;charset=utf-8' })
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = fileName.endsWith('.m') ? fileName : `${fileName}.m`
+    a.click()
+  }, [sourceCode, fileName])
+
+  const handleFileUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    const reader = new FileReader()
+    reader.onload = (ev) => {
+      const text = (ev.target?.result as string) ?? ''
+      if (file.name.toLowerCase().endsWith('.m')) {
+        setFileName(file.name)
+        setEditorCode(text)
+        setIsEditorMode(true)
+        setEditorErrorLine(null)
+      } else {
+        const csv = text ? csvToAssignment(file.name, text) : null
+        if (!csv) {
+          pushItems([{ type: 'error', text: `No numeric data found in ${file.name}\n` }])
+          return
+        }
+        executeCode(csv.code, { echo: false }).then(result => {
+          if (result.status === 'ok') pushItems([{ type: 'info', text: `Imported ${file.name} as '${csv.varName}' (${csv.rows}x${csv.cols} matrix)\n` }])
+        })
+      }
+    }
+    reader.readAsText(file)
+    e.target.value = ''
+  }, [executeCode, pushItems])
+
+  const insertMobileSymbol = useCallback((sym: string) => {
+    if (isEditorMode) {
+      setEditorCode(prev => prev + sym)
+    } else {
+      setInput(prev => prev + sym)
+      inputRef.current?.focus()
+    }
+  }, [isEditorMode])
+
+  const replSigHelp = useMemo(
+    () => findEnclosingFunctionHelp(input, input.length),
+    [input],
+  )
+
   return (
-    <div className={styles.playground}>
+    <div className={styles.playground} onClick={() => setShowToolsMenu(false)}>
       <Suspense fallback={null}>
         <QueryCodeLoader onLoadCode={handleQueryCode} />
       </Suspense>
+      <input
+        ref={uploadInputRef}
+        type="file"
+        accept=".m,.csv,.tsv,.txt"
+        style={{ display: 'none' }}
+        onChange={handleFileUpload}
+      />
       <h1 className={styles.srOnly}>MatFree Online Matrix Playground, Plotter, and ODE45 REPL</h1>
       <noscript>
         <div className={styles.noscriptBanner}>
@@ -370,7 +457,7 @@ function PlaygroundInner() {
         </a>
         <div className={styles.headerTabs}>
           <button className={`${styles.tab} ${!isEditorMode ? styles.tabActive : ''}`} onClick={() => setIsEditorMode(false)}>Terminal</button>
-          <button className={`${styles.tab} ${isEditorMode ? styles.tabActive : ''}`} onClick={() => setIsEditorMode(true)}>Editor</button>
+          <button className={`${styles.tab} ${isEditorMode ? styles.tabActive : ''}`} onClick={() => setIsEditorMode(true)}>Split IDE</button>
         </div>
         <div className={styles.headerActions}>
           <button className={`${styles.actionBtn} ${styles.examplesToggle}`} onClick={() => { setShowFiles(false); setShowExamples(v => !v) }}>
@@ -379,26 +466,52 @@ function PlaygroundInner() {
           <button className={styles.actionBtn} onClick={() => setCmdPaletteOpen(true)} title="Command Palette (Ctrl+K)">
             Search
           </button>
-          <button className={styles.actionBtn} onClick={() => setShowFiles(v => !v)} title="File browser">
+          <button className={styles.actionBtn} onClick={() => setShowFiles(v => !v)} title="Saved scripts">
             Files
-          </button>
-          <button className={styles.actionBtn} onClick={() => setShowLoadUrl(true)} title="Load CSV from URL">
-            Load URL
-          </button>
-          <button className={styles.actionBtn} onClick={() => setShowMathEditor(v => !v)} title="Visual math equation editor">
-            Math
           </button>
           <button className={styles.actionBtn} onClick={() => setShowVars(v => !v)}>
             {showVars ? 'Hide Vars' : 'Vars'}
           </button>
-          <button className={styles.actionBtn} onClick={() => {
-            setExportLang(exportLang ? null : 'python')
-          }} title="Export to Python/Julia">
-            Export
-          </button>
+
+          <div className={styles.toolsWrap} onClick={e => e.stopPropagation()}>
+            <button
+              className={styles.actionBtn}
+              onClick={() => setShowToolsMenu(v => !v)}
+              aria-expanded={showToolsMenu}
+            >
+              Tools &#9662;
+            </button>
+            {showToolsMenu && (
+              <div className={styles.toolsMenu}>
+                <button className={styles.toolsItem} onClick={() => { setShowToolsMenu(false); setShowMathEditor(true) }}>
+                  <span>Equation Builder</span>
+                </button>
+                <button className={styles.toolsItem} onClick={() => { setShowToolsMenu(false); uploadInputRef.current?.click() }}>
+                  <span>Import .m / .csv File…</span>
+                </button>
+                <button className={styles.toolsItem} onClick={() => { setShowToolsMenu(false); setShowLoadUrl(true) }}>
+                  <span>Load CSV from URL…</span>
+                </button>
+                <div className={styles.toolsDivider} />
+                <button className={styles.toolsItem} onClick={() => { setShowToolsMenu(false); downloadScript() }}>
+                  <span>Download Script (.m)</span>
+                </button>
+                <button className={styles.toolsItem} onClick={() => { setShowToolsMenu(false); setExportLang('python') }}>
+                  <span>Export Python / Julia…</span>
+                </button>
+                <div className={styles.toolsDivider} />
+                <a href="/functions" className={styles.toolsItem} onClick={() => setShowToolsMenu(false)}>
+                  <span>200+ Functions Reference</span>
+                </a>
+                <button className={styles.toolsItem} onClick={() => { setShowToolsMenu(false); setShowShortcuts(s => !s) }}>
+                  <span>Keyboard Shortcuts</span>
+                </button>
+              </div>
+            )}
+          </div>
+
           <a href="/notebook" className={styles.actionBtn} style={{ textDecoration: 'none' }}>Notebook</a>
-          <a href="/functions" className={styles.actionBtn} style={{ textDecoration: 'none' }}>Functions</a>
-          <button className={styles.actionBtn} onClick={() => setShowShortcuts(s => !s)}>Keys</button>
+          <ThemeToggle />
           <button className={styles.actionBtn} onClick={() => shareCode(sourceCode())}>
             {shareMsg || 'Share'}
           </button>
@@ -418,7 +531,7 @@ function PlaygroundInner() {
           <aside className={`${styles.sidebar} ${styles.sidebarOpen}`}>
             <FileTree
               visible={showFiles}
-              onOpen={(f: MFFile) => { setEditorCode(f.content); setFileName(f.name); setIsEditorMode(true) }}
+              onOpen={(f: MFFile) => { setEditorCode(f.content); setFileName(f.name); setIsEditorMode(true); setEditorErrorLine(null) }}
               currentCode={editorCode}
               currentName={fileName}
               onNameChange={setFileName}
@@ -438,6 +551,7 @@ function PlaygroundInner() {
         )}
 
         <div
+          ref={mainAreaRef}
           className={`${styles.mainArea} ${isDragOver ? styles.dragOver : ''}`}
           onDragOver={e => { e.preventDefault(); setIsDragOver(true) }}
           onDragLeave={() => setIsDragOver(false)}
@@ -447,28 +561,43 @@ function PlaygroundInner() {
           {isDragOver && <div className={styles.dropOverlay}>Drop CSV file to import</div>}
 
           {isEditorMode && (
-            <div className={styles.editor}>
-              <div className={styles.editorBar}>
-                <span>{fileName}</span>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                  {showBusy && <span className={styles.runningLabel}>Running {elapsed.toFixed(1)}s</span>}
-                  {busy && canStop
-                    ? <button className={styles.stopBtn} onClick={stop} title="Stop running code (Ctrl+C)">Stop</button>
-                    : <button className={styles.runBtn} onClick={runEditor} disabled={busy}>Run (Ctrl+Enter)</button>}
+            <>
+              <div className={styles.editor} style={{ height: `${editorHeightPct}%` }}>
+                <div className={styles.editorBar}>
+                  <span>{fileName}</span>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    {showBusy && <span className={styles.runningLabel}>Running {elapsed.toFixed(1)}s</span>}
+                    <button
+                      type="button"
+                      onClick={downloadScript}
+                      style={{ background: 'none', border: '1px solid var(--border)', color: 'var(--text-muted)', padding: '3px 9px', borderRadius: 5, fontSize: 11, cursor: 'pointer' }}
+                      title="Download .m file"
+                    >
+                      Save .m
+                    </button>
+                    {busy && canStop
+                      ? <button className={styles.stopBtn} onClick={stop} title="Stop running code (Ctrl+C)">Stop</button>
+                      : <button className={styles.runBtn} onClick={runEditor} disabled={busy}>Run (Ctrl+Enter)</button>}
+                  </div>
+                </div>
+                <div className={styles.editorWrap}>
+                  <CodeEditor
+                    value={editorCode}
+                    onChange={v => { setEditorCode(v); if (editorErrorLine) setEditorErrorLine(null) }}
+                    onKeyDown={handleEditorKeyDown}
+                    placeholder="Write your .m script here… (Ctrl+Enter to run)"
+                    errorLine={editorErrorLine}
+                  />
                 </div>
               </div>
-              <div className={styles.editorWrap}>
-                <div className={styles.lineNumbers}>
-                  {editorCode.split('\n').map((_, i) => <div key={i}>{i + 1}</div>)}
-                </div>
-                <CodeEditor
-                  value={editorCode}
-                  onChange={setEditorCode}
-                  onKeyDown={handleEditorKeyDown}
-                  placeholder="Write your code here..."
-                />
+              <div
+                className={styles.splitHandle}
+                onMouseDown={startSplitResize}
+                title="Drag to resize editor and terminal"
+              >
+                <span className={styles.splitGrip} />
               </div>
-            </div>
+            </>
           )}
 
           <div className={`${styles.terminal} ${isEditorMode ? styles.terminalSplit : ''}`} ref={termRef} onClick={() => inputRef.current?.focus()}>
@@ -497,6 +626,12 @@ function PlaygroundInner() {
                 {canStop && <span className={styles.busyHint}>or press Ctrl+C</span>}
               </div>
             )}
+            {replSigHelp && (
+              <div className={styles.replSigHint}>
+                <strong style={{ color: 'var(--accent-light)' }}>{replSigHelp.syntax}</strong>
+                <span>— {replSigHelp.description}</span>
+              </div>
+            )}
             <div className={styles.inputLine} style={{ position: 'relative' }}>
               <Autocomplete
                 query={acWord}
@@ -519,12 +654,31 @@ function PlaygroundInner() {
               />
             </div>
           </div>
+
+          <div className={styles.mobileKeyBar}>
+            {['[', ']', '(', ')', ';', ':', '.*', './', '.^', "'", '@', '=', 'pi'].map(sym => (
+              <button key={sym} type="button" className={styles.mobileKeyBtn} onClick={() => insertMobileSymbol(sym)}>
+                {sym}
+              </button>
+            ))}
+            <button
+              type="button"
+              className={styles.mobileRunBtn}
+              onClick={() => (isEditorMode ? runEditor() : handleSubmit())}
+            >
+              Run &#9654;
+            </button>
+          </div>
         </div>
 
         {showVars && (
           <aside className={styles.rightPanel}>
             <h3>Workspace</h3>
-            <VariableExplorer vars={vars} onInspect={(name) => executeCode(`disp(${name})`)} />
+            <VariableExplorer
+              vars={vars}
+              onInspect={(name) => executeCode(`disp(${name})`)}
+              onPlot={(code) => executeCode(code)}
+            />
           </aside>
         )}
       </div>

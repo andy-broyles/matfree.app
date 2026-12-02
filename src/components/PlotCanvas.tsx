@@ -7,6 +7,7 @@ import { PALETTE } from '@/engine/plot'
 interface Props {
   figure: PlotFigure
   onExport?: () => void
+  inLightbox?: boolean
 }
 
 const DARK = {
@@ -18,9 +19,10 @@ const DARK = {
 
 type ZoomState = { xMin: number; xMax: number; yMin: number; yMax: number } | null
 
-export default function PlotCanvas({ figure }: Props) {
+export default function PlotCanvas({ figure, inLightbox = false }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
+  const [expanded, setExpanded] = useState(false)
   const [tooltip, setTooltip] = useState<{ x: number; y: number; text: string } | null>(null)
   const [dims, setDims] = useState({ w: figure.width, h: figure.height })
   const [zoom, setZoom] = useState<ZoomState>(null)
@@ -368,45 +370,98 @@ export default function PlotCanvas({ figure }: Props) {
   }, [figure, dims, zoom])
 
   return (
-    <div ref={containerRef} style={{ position: 'relative', width: '100%', maxWidth: 800 }}>
-      <canvas
-        ref={canvasRef}
-        onMouseMove={handleMouseMove}
-        onMouseDown={handleMouseDown}
-        onMouseUp={handleMouseUp}
-        onMouseLeave={() => { setTooltip(null); setCrosshair(null); setDragStart(null); setIsPanning(false) }}
-        onDoubleClick={handleDoubleClick}
-        onWheel={handleWheel}
-        style={{ display: 'block', borderRadius: 8, cursor: isPanning ? 'grabbing' : dragStart ? 'crosshair' : 'crosshair' }}
-      />
-      {tooltip && (
-        <div style={{
-          position: 'absolute', left: tooltip.x + 12, top: tooltip.y - 28,
-          background: '#1e1e2e', color: '#e4e4ef', padding: '4px 10px',
-          borderRadius: 6, fontSize: 12, fontFamily: 'var(--font-mono)',
-          pointerEvents: 'none', border: '1px solid #3a3a52', whiteSpace: 'nowrap',
-          zIndex: 10,
-        }}>{tooltip.text}</div>
-      )}
-      <div style={{ position: 'absolute', top: 6, right: 6, display: 'flex', gap: 4 }}>
-        <button onClick={exportPNG} style={{
-          background: 'rgba(30,30,46,0.85)', border: '1px solid #3a3a52', color: '#a0a0b8',
-          padding: '3px 10px', borderRadius: 5, fontSize: 11, cursor: 'pointer', fontFamily: 'var(--font-mono)',
-        }} title="Download as PNG">PNG</button>
-        <button onClick={exportVectorSVG} style={{
-          background: 'rgba(30,30,46,0.85)', border: '1px solid #3a3a52', color: '#a0a0b8',
-          padding: '3px 10px', borderRadius: 5, fontSize: 11, cursor: 'pointer', fontFamily: 'var(--font-mono)',
-        }} title="Download crisp vector SVG">SVG</button>
-        <button onClick={exportCSV} style={{
-          background: 'rgba(30,30,46,0.85)', border: '1px solid #3a3a52', color: '#a0a0b8',
-          padding: '3px 10px', borderRadius: 5, fontSize: 11, cursor: 'pointer', fontFamily: 'var(--font-mono)',
-        }} title="Export data as CSV">CSV</button>
-        {zoom && <button onClick={() => { setZoom(null); setZoomStack([]) }} style={{
-          background: 'rgba(99,102,241,0.2)', border: '1px solid rgba(99,102,241,0.4)', color: '#818cf8',
-          padding: '3px 10px', borderRadius: 5, fontSize: 11, cursor: 'pointer', fontFamily: 'var(--font-mono)',
-        }} title="Reset zoom">Reset</button>}
+    <>
+      <div ref={containerRef} style={{ position: 'relative', width: '100%', maxWidth: inLightbox ? 1120 : 800 }}>
+        <canvas
+          ref={canvasRef}
+          onMouseMove={handleMouseMove}
+          onMouseDown={handleMouseDown}
+          onMouseUp={handleMouseUp}
+          onMouseLeave={() => { setTooltip(null); setCrosshair(null); setDragStart(null); setIsPanning(false) }}
+          onDoubleClick={handleDoubleClick}
+          onWheel={handleWheel}
+          style={{ display: 'block', borderRadius: 8, cursor: isPanning ? 'grabbing' : dragStart ? 'crosshair' : 'crosshair' }}
+        />
+        {tooltip && (
+          <div style={{
+            position: 'absolute', left: tooltip.x + 12, top: tooltip.y - 28,
+            background: '#1e1e2e', color: '#e4e4ef', padding: '4px 10px',
+            borderRadius: 6, fontSize: 12, fontFamily: 'var(--font-mono)',
+            pointerEvents: 'none', border: '1px solid #3a3a52', whiteSpace: 'nowrap',
+            zIndex: 10,
+          }}>{tooltip.text}</div>
+        )}
+        <div style={{ position: 'absolute', top: 6, right: 6, display: 'flex', gap: 4 }}>
+          <button onClick={exportPNG} style={{
+            background: 'rgba(30,30,46,0.85)', border: '1px solid #3a3a52', color: '#a0a0b8',
+            padding: '3px 10px', borderRadius: 5, fontSize: 11, cursor: 'pointer', fontFamily: 'var(--font-mono)',
+          }} title="Download as PNG">PNG</button>
+          <button onClick={exportVectorSVG} style={{
+            background: 'rgba(30,30,46,0.85)', border: '1px solid #3a3a52', color: '#a0a0b8',
+            padding: '3px 10px', borderRadius: 5, fontSize: 11, cursor: 'pointer', fontFamily: 'var(--font-mono)',
+          }} title="Download crisp vector SVG">SVG</button>
+          <button onClick={exportCSV} style={{
+            background: 'rgba(30,30,46,0.85)', border: '1px solid #3a3a52', color: '#a0a0b8',
+            padding: '3px 10px', borderRadius: 5, fontSize: 11, cursor: 'pointer', fontFamily: 'var(--font-mono)',
+          }} title="Export data as CSV">CSV</button>
+          {!inLightbox && (
+            <button onClick={() => setExpanded(true)} style={{
+              background: 'rgba(30,30,46,0.85)', border: '1px solid #3a3a52', color: '#a0a0b8',
+              padding: '3px 9px', borderRadius: 5, fontSize: 11, cursor: 'pointer', fontFamily: 'var(--font-mono)',
+            }} title="Expand plot fullscreen">Expand</button>
+          )}
+          {zoom && <button onClick={() => { setZoom(null); setZoomStack([]) }} style={{
+            background: 'rgba(99,102,241,0.2)', border: '1px solid rgba(99,102,241,0.4)', color: '#818cf8',
+            padding: '3px 10px', borderRadius: 5, fontSize: 11, cursor: 'pointer', fontFamily: 'var(--font-mono)',
+          }} title="Reset zoom">Reset</button>}
+        </div>
       </div>
-    </div>
+
+      {expanded && !inLightbox && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0, 0, 0, 0.78)',
+            zIndex: 1200,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 24,
+            backdropFilter: 'blur(4px)',
+          }}
+          onClick={() => setExpanded(false)}
+        >
+          <div
+            style={{ width: 'min(1120px, 94vw)', position: 'relative' }}
+            onClick={e => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <span style={{ color: '#e4e4ef', fontSize: 13, fontFamily: 'var(--font-mono)' }}>
+                {figure.title || `Figure ${figure.id}`} — Drag to zoom · Shift+drag to pan · Double-click to reset
+              </span>
+              <button
+                type="button"
+                onClick={() => setExpanded(false)}
+                style={{
+                  background: '#1e1e2e',
+                  border: '1px solid #3a3a52',
+                  color: '#e4e4ef',
+                  padding: '4px 12px',
+                  borderRadius: 6,
+                  fontSize: 12,
+                  cursor: 'pointer',
+                }}
+              >
+                Close ×
+              </button>
+            </div>
+            <PlotCanvas figure={figure} inLightbox />
+          </div>
+        </div>
+      )}
+    </>
   )
 }
 
