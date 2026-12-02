@@ -206,6 +206,16 @@
   margin-bottom: 16px;
 }
 
+.disclaimer {
+  margin-top: 40px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-muted);
+  opacity: 0.78;
+}
+
 @media (max-width: 640px) {
   .table thead { display: none; }
   .table,

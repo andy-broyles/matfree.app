@@ -428,6 +428,7 @@ export default function NotebookPage() {
           <button onClick={clearOutputs} style={hdrBtn} title="Remove all cell outputs (variables are kept)">Clear outputs</button>
           <button onClick={() => setShowVars(v => !v)} style={hdrBtn}>{showVars ? 'Hide Vars' : 'Vars'}</button>
           <a href="/playground" style={{ ...hdrBtn, textDecoration: 'none', display: 'inline-block' }}>Playground</a>
+          <a href="/functions" style={{ ...hdrBtn, textDecoration: 'none', display: 'inline-block' }}>Functions</a>
           {showBusy && <span style={{ color: '#eab308', fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>Running {elapsed.toFixed(1)}s</span>}
           {busy && canStop ? (
             <button onClick={stopAll} style={{ ...hdrBtn, background: '#ef4444', border: 'none', color: '#fff', fontWeight: 600 }} title="Stop running code (Ctrl+C)">Stop</button>
@@ -505,6 +506,17 @@ export default function NotebookPage() {
 
       <div style={{ display: 'flex', maxWidth: 1200, margin: '0 auto' }}>
         <div style={{ flex: 1, padding: '24px 20px', maxWidth: showVars ? 720 : 900, minWidth: 0 }}>
+          {!ready && (
+            <section style={{ padding: '16px 20px', borderRadius: 8, border: '1px solid #1e1e2e', background: '#0e0e16', color: '#a0a0b8', fontSize: 13, lineHeight: 1.6 }}>
+              <h1 style={{ margin: '0 0 8px', fontSize: 18, color: '#e4e4ef' }}>MatFree Interactive Scientific Notebook</h1>
+              <p style={{ margin: '0 0 8px' }}>
+                Combine executable 1-based matrix code cells, Markdown notes, LaTeX equations, and inline 2D/3D plots in a zero-install browser notebook. Run linear algebra, ODE45 differential equations, FFT signal analysis, and symbolic calculus locally, then share notebooks via URL.
+              </p>
+              <p style={{ margin: 0 }}>
+                Explore the <a href="/playground" style={{ color: '#818cf8' }}>Playground REPL</a> or browse the <a href="/functions" style={{ color: '#818cf8' }}>200+ built-in functions reference</a>.
+              </p>
+            </section>
+          )}
           {ready && cells.map((cell, i) => (
             <div key={cell.id} style={{ marginBottom: 8, borderRadius: 8, border: `1px solid ${cell.status === 'running' ? '#3f3f8f' : '#1e1e2e'}`, background: '#0e0e16' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '4px 10px', background: '#13131d', borderRadius: '8px 8px 0 0', borderBottom: '1px solid #1e1e2e' }}>

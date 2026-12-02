@@ -2,6 +2,7 @@
 // Full CAS: symbolic variables, differentiation, integration, solving, simplification
 
 import { Value, Matrix, RuntimeError } from './value'
+import { companionRoots } from './linalg'
 import type { Interpreter } from './interpreter'
 
 // ═══════════════════════════════════════════════════════════════
@@ -77,8 +78,19 @@ function wrap(inner: SymExpr, outer: SymExpr): string {
 // ═══════════════════════════════════════════════════════════════
 
 export function parseSym(input: string): SymExpr {
+  // Support equation syntax 'lhs = rhs' by normalizing to '(lhs) - (rhs)'
+  const eqIdx = input.indexOf('=')
+  if (eqIdx >= 0 && input[eqIdx + 1] !== '=') {
+    const lhs = input.slice(0, eqIdx).trim()
+    const rhs = input.slice(eqIdx + 1).trim()
+    if (!lhs || !rhs || rhs.includes('=')) {
+      throw new RuntimeError(`Symbolic parser: invalid equation '${input}'`)
+    }
+    return ADD(parseSym(lhs), NEG(parseSym(rhs)))
+  }
+
   let pos = 0
-  const skip = () => { while (pos < input.length && input[pos] === ' ') pos++ }
+  const skip = () => { while (pos < input.length && /\s/.test(input[pos])) pos++ }
   const peek = () => input[pos] || ''
   const advance = () => input[pos++]
 
@@ -91,6 +103,7 @@ export function parseSym(input: string): SymExpr {
       const op = advance(); skip()
       const right = mulDiv()
       left = op === '+' ? ADD(left, right) : ADD(left, NEG(right))
+      skip()
     }
     return left
   }
@@ -98,24 +111,33 @@ export function parseSym(input: string): SymExpr {
   function mulDiv(): SymExpr {
     let left = unary()
     skip()
-    while (peek() === '*' || peek() === '/') {
-      const op = advance(); skip()
-      const right = unary()
-      left = op === '*' ? MUL(left, right) : DIV(left, right)
+    while (true) {
+      if (peek() === '*' || peek() === '/') {
+        const op = advance(); skip()
+        const right = unary()
+        left = op === '*' ? MUL(left, right) : DIV(left, right)
+        skip()
+      } else if (peek() === '(' || /[a-zA-Z]/.test(peek())) {
+        // Implicit multiplication via juxtaposition: 2x, 3(x+1), (x+1)(x-1), 2 sin(x)
+        const right = power()
+        left = MUL(left, right)
+        skip()
+      } else {
+        break
+      }
     }
-    // Implicit multiplication: 2x, x*y (juxtaposition)
     return left
   }
 
   function unary(): SymExpr {
     skip()
-    if (peek() === '-') { advance(); skip(); return NEG(power()) }
-    if (peek() === '+') { advance(); skip() }
+    if (peek() === '-') { advance(); skip(); return NEG(unary()) }
+    if (peek() === '+') { advance(); skip(); return unary() }
     return power()
   }
 
   function power(): SymExpr {
-    let base = atom()
+    const base = atom()
     skip()
     if (peek() === '^') { advance(); skip(); return POW(base, unary()) }
     return base
@@ -123,11 +145,32 @@ export function parseSym(input: string): SymExpr {
 
   function atom(): SymExpr {
     skip()
-    if (peek() === '(') { advance(); const e = expr(); skip(); if (peek() === ')') advance(); return e }
+    if (peek() === '(') {
+      advance()
+      const e = expr()
+      skip()
+      if (peek() !== ')') throw new RuntimeError("Symbolic parser: expected ')'")
+      advance()
+      return e
+    }
     if (/\d/.test(peek()) || (peek() === '.' && /\d/.test(input[pos + 1] || ''))) {
       let num = ''
-      while (/[\d.]/.test(peek())) num += advance()
-      return N(parseFloat(num))
+      let hasDot = false
+      while (/\d/.test(peek()) || (!hasDot && peek() === '.')) {
+        if (peek() === '.') hasDot = true
+        num += advance()
+      }
+      if ((peek() === 'e' || peek() === 'E') && /[\d+-]/.test(input[pos + 1] || '')) {
+        const next2 = input[pos + 1] || ''
+        if (/\d/.test(next2) || ((next2 === '+' || next2 === '-') && /\d/.test(input[pos + 2] || ''))) {
+          num += advance()
+          if (peek() === '+' || peek() === '-') num += advance()
+          while (/\d/.test(peek())) num += advance()
+        }
+      }
+      const parsed = Number(num)
+      if (Number.isNaN(parsed)) throw new RuntimeError(`Symbolic parser: invalid number '${num}'`)
+      return N(parsed)
     }
     if (/[a-zA-Z]/.test(peek())) {
       let name = ''
@@ -138,15 +181,23 @@ export function parseSym(input: string): SymExpr {
       if (name === 'e' && peek() !== '(') return N(Math.E)
       // Function call
       if (peek() === '(') {
-        advance(); const arg = expr(); skip(); if (peek() === ')') advance()
+        advance()
+        const arg = expr()
+        skip()
+        if (peek() !== ')') throw new RuntimeError(`Symbolic parser: expected ')' after ${name}(...`)
+        advance()
         return FN(name, arg)
       }
       return V(name)
     }
-    throw new RuntimeError(`Symbolic parser: unexpected '${peek()}'`)
+    throw new RuntimeError(`Symbolic parser: unexpected '${peek() || 'end of input'}'`)
   }
 
   const result = expr()
+  skip()
+  if (pos < input.length) {
+    throw new RuntimeError(`Symbolic parser: unexpected '${input.slice(pos)}'`)
+  }
   return result
 }
 
@@ -352,33 +403,49 @@ function integrateRaw(e: SymExpr, x: string): SymExpr {
       // c * f(x) -> c * int(f)
       if (!containsVar(e.left, x)) return MUL(e.left, integrateRaw(e.right, x))
       if (!containsVar(e.right, x)) return MUL(e.right, integrateRaw(e.left, x))
-      // Integration by parts: p(x) * g(x) where p is polynomial and g is
-      // repeatedly integrable (exp/sin/cos/...). Each step lowers the
-      // polynomial degree by one, so the recursion terminates.
+      // Polynomial * polynomial -> expand and integrate term-by-term
       const dl = polyDegree(e.left, x), dr = polyDegree(e.right, x)
+      if (dl !== null && dr !== null) {
+        const expd = expand(e)
+        if (expd.kind !== 'mul') return integrateRaw(expd, x)
+      }
+      // Integration by parts: p(x) * g(x) where p is polynomial and g is repeatedly integrable
       if (dl !== null && dr === null) { const r = tryByParts(e.left, e.right, x); if (r) return r }
       if (dr !== null && dl === null) { const r = tryByParts(e.right, e.left, x); if (r) return r }
       break
     }
 
     case 'pow': {
-      // x^n -> x^(n+1)/(n+1) when n != -1
-      if (isVar(e.base, x) && !containsVar(e.exp, x)) {
-        if (isNum(e.exp, -1)) return FN('ln', FN('abs', V(x)))
-        const n1 = simplify(ADD(e.exp, N(1)))
-        return DIV(POW(V(x), n1), n1)
+      // (a*x + b)^n -> (a*x + b)^(n+1) / (a * (n+1)) when n != -1 (covers x^n when a=1, b=0)
+      if (polyDegree(e.base, x) === 1 && !containsVar(e.exp, x)) {
+        const aExpr = getLinearCoeffExpr(e.base, x)
+        if (aExpr) {
+          if (isNum(e.exp, -1)) return DIV(FN('ln', FN('abs', e.base)), aExpr)
+          const n1 = simplify(ADD(e.exp, N(1)))
+          return DIV(POW(e.base, n1), MUL(aExpr, n1))
+        }
       }
-      // a^x -> a^x / ln(a)
-      if (!containsVar(e.base, x) && isVar(e.exp, x))
-        return DIV(e, FN('ln', e.base))
+      // Polynomial raised to positive integer power -> expand and integrate
+      if (e.exp.kind === 'num' && Number.isInteger(e.exp.value) && e.exp.value > 1 && polyDegree(e.base, x) !== null) {
+        const expd = expand(e)
+        if (expd.kind !== 'pow') return integrateRaw(expd, x)
+      }
+      // a^(k*x + c) -> a^(k*x + c) / (k * ln(a))
+      if (!containsVar(e.base, x) && polyDegree(e.exp, x) === 1) {
+        const kExpr = getLinearCoeffExpr(e.exp, x)
+        if (kExpr) return DIV(e, MUL(kExpr, FN('ln', e.base)))
+      }
       break
     }
 
     case 'div': {
-      // 1/x -> ln|x|
-      if (isNum(e.num, 1) && isVar(e.den, x)) return FN('ln', FN('abs', V(x)))
       // f(x)/c
       if (!containsVar(e.den, x)) return DIV(integrateRaw(e.num, x), e.den)
+      // c / (a*x + b) -> (c / a) * ln|a*x + b|
+      if (!containsVar(e.num, x) && polyDegree(e.den, x) === 1) {
+        const aExpr = getLinearCoeffExpr(e.den, x)
+        if (aExpr) return MUL(DIV(e.num, aExpr), FN('ln', FN('abs', e.den)))
+      }
       break
     }
 
@@ -393,18 +460,20 @@ function integrateRaw(e: SymExpr, x: string): SymExpr {
           case 'ln': case 'log': return ADD(MUL(V(x), FN('ln', V(x))), NEG(V(x)))
           case 'sinh': return FN('cosh', V(x))
           case 'cosh': return FN('sinh', V(x))
+          case 'tanh': return FN('ln', FN('cosh', V(x)))
           case 'sec': return FN('ln', FN('abs', ADD(FN('sec', V(x)), FN('tan', V(x)))))
           case 'asin': return ADD(MUL(V(x), FN('asin', V(x))), FN('sqrt', ADD(N(1), NEG(POW(V(x), N(2))))))
           case 'acos': return ADD(MUL(V(x), FN('acos', V(x))), NEG(FN('sqrt', ADD(N(1), NEG(POW(V(x), N(2)))))))
           case 'atan': return ADD(MUL(V(x), FN('atan', V(x))), NEG(DIV(FN('ln', ADD(N(1), POW(V(x), N(2)))), N(2))))
+          case 'sqrt': return MUL(DIV(N(2), N(3)), POW(V(x), DIV(N(3), N(2))))
         }
       }
-      // Linear substitution: f(ax+b) -> F(ax+b)/a
-      if (e.arg.kind === 'add' || e.arg.kind === 'mul') {
-        const a = getLinearCoeff(e.arg, x)
-        if (a) {
+      // Commutative affine substitution: f(a*x + b) -> F(a*x + b) / a for ANY degree-1 expression in x
+      if (polyDegree(e.arg, x) === 1) {
+        const aExpr = getLinearCoeffExpr(e.arg, x)
+        if (aExpr) {
           const inner = integrateRaw(FN(e.name, V(x)), x)
-          return DIV(substitute(inner, x, e.arg), N(a))
+          return DIV(substitute(inner, x, e.arg), aExpr)
         }
       }
       break
@@ -454,13 +523,15 @@ function tryByParts(u: SymExpr, g: SymExpr, x: string): SymExpr | null {
   return ADD(MUL(u, v), NEG(rest))
 }
 
-function getLinearCoeff(e: SymExpr, x: string): number | null {
-  if (e.kind === 'mul' && e.left.kind === 'num' && isVar(e.right, x)) return e.left.value
-  if (e.kind === 'add') {
-    const l = getLinearCoeff(e.left, x)
-    if (l && !containsVar(e.right, x)) return l
-  }
-  return null
+/**
+ * Exact slope a of a degree-1 affine expression a*x + b (independent of term order,
+ * negation, division by constants, or symbolic parameters).
+ */
+function getLinearCoeffExpr(e: SymExpr, x: string): SymExpr | null {
+  if (polyDegree(e, x) !== 1) return null
+  const da = simplify(differentiate(e, x))
+  if (containsVar(da, x) || isNum(da, 0)) return null
+  return da
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -559,69 +630,188 @@ export function taylor(e: SymExpr, x: string, a: number, n: number): SymExpr {
 // Equation Solving (symbolic, for simple forms)
 // ═══════════════════════════════════════════════════════════════
 
+function cleanNum(v: number): number {
+  const rounded = Math.round(v)
+  if (Math.abs(v - rounded) < 1e-11 * Math.max(1, Math.abs(rounded))) return rounded === 0 ? 0 : rounded
+  return Math.abs(v) < 1e-14 ? 0 : v
+}
+
 export function solveSymbolic(e: SymExpr, x: string): SymExpr[] {
   e = simplify(e)
-  // Linear: ax + b = 0 -> x = -b/a
-  const lin = extractLinear(e, x)
-  if (lin) return [simplify(DIV(NEG(N(lin.b)), N(lin.a)))]
-
-  // Quadratic: ax^2 + bx + c = 0
-  const quad = extractQuadratic(e, x)
-  if (quad) {
-    const { a, b, c } = quad
-    const disc = b * b - 4 * a * c
-    if (disc >= 0) {
-      const sq = Math.sqrt(disc)
-      return [simplify(N((-b + sq) / (2 * a))), simplify(N((-b - sq) / (2 * a)))]
-    }
-    return [] // complex roots
+  // Clear constant-free denominators if rational in x: N(x)/D(x) = 0 -> N(x) = 0 (filtering poles)
+  let poleGuard: SymExpr | null = null
+  if (e.kind === 'div') {
+    poleGuard = e.den
+    e = simplify(e.num)
   }
 
-  // Polynomial roots via Newton's method
+  const validRoot = (r: SymExpr): boolean => {
+    if (!poleGuard) return true
+    try {
+      if (r.kind === 'num') return Math.abs(evaluate(poleGuard, { [x]: r.value })) > 1e-9
+    } catch { }
+    return true
+  }
+
+  const deg = polyDegree(e, x)
+
+  if (deg === 0) return []
+
+  // Structural degree 1: exact symbolic linear solve a*x + b = 0 -> x = -b/a
+  if (deg === 1) {
+    const a = simplify(differentiate(e, x))
+    const b = simplify(substitute(e, x, N(0)))
+    if (isNum(a, 0)) return []
+    const r = simplify(DIV(NEG(b), a))
+    if (r.kind === 'num') return validRoot(r) ? [N(cleanNum(r.value))] : []
+    return validRoot(r) ? [r] : []
+  }
+
+  // Structural degree 2: exact quadratic formula when coefficients are numeric
+  if (deg === 2) {
+    const quad = extractExactPolyCoeffs(e, x, 2)
+    if (quad) {
+      const [a, b, c] = quad // a*x^2 + b*x + c
+      if (Math.abs(a) > 1e-14) {
+        const disc = b * b - 4 * a * c
+        if (Math.abs(disc) < 1e-14 * (b * b + Math.abs(4 * a * c))) {
+          const r = N(cleanNum(-b / (2 * a)))
+          return validRoot(r) ? [r] : []
+        }
+        if (disc > 0) {
+          const sq = Math.sqrt(disc)
+          const q = -0.5 * (b + (b >= 0 ? sq : -sq))
+          const r1 = cleanNum(q / a)
+          const r2 = cleanNum(c / q)
+          const out = [N(r1), N(r2)].filter(validRoot)
+          return out
+        }
+        return [] // complex roots
+      }
+    }
+    // Symbolic quadratic fallback: (-b +- sqrt(b^2 - 4ac)) / (2a)
+    const d1 = simplify(differentiate(e, x))
+    const aSym = simplify(DIV(differentiate(d1, x), N(2)))
+    const bSym = simplify(substitute(d1, x, N(0)))
+    const cSym = simplify(substitute(e, x, N(0)))
+    const discSym = simplify(ADD(POW(bSym, N(2)), NEG(MUL(N(4), MUL(aSym, cSym)))))
+    const r1 = simplify(DIV(ADD(NEG(bSym), FN('sqrt', discSym)), MUL(N(2), aSym)))
+    const r2 = simplify(DIV(ADD(NEG(bSym), NEG(FN('sqrt', discSym))), MUL(N(2), aSym)))
+    return [r1, r2].filter(validRoot)
+  }
+
+  // Structural polynomial of degree >= 3: exact companion matrix Schur eigenvalues + Newton polish!
+  if (deg !== null && deg >= 3 && deg <= 64) {
+    const coeffs = extractExactPolyCoeffs(e, x, deg)
+    if (coeffs) {
+      const compRoots = companionRoots(coeffs)
+      const deriv = simplify(differentiate(e, x))
+      const realRoots: number[] = []
+      for (let idx = 0; idx < compRoots.numel(); idx++) {
+        const cRe = compRoots.data[idx]
+        const cIm = compRoots.imag ? compRoots.imag[idx] : 0
+        if (Math.abs(cIm) > 1e-6 * Math.max(1, Math.abs(cRe))) continue
+        let xr = cRe
+        // Polish simple real roots via Newton-Raphson
+        for (let it = 0; it < 8; it++) {
+          const fx = evaluate(e, { [x]: xr })
+          const dfx = evaluate(deriv, { [x]: xr })
+          if (Math.abs(dfx) < 1e-13) break
+          const step = fx / dfx
+          xr -= step
+          if (Math.abs(step) < 1e-15 * Math.max(1, Math.abs(xr))) break
+        }
+        xr = cleanNum(xr)
+        if (!realRoots.some(prev => Math.abs(prev - xr) < 1e-7 * Math.max(1, Math.abs(xr)))) {
+          realRoots.push(xr)
+        }
+      }
+      realRoots.sort((a, b) => a - b)
+      return realRoots.map(v => N(v)).filter(validRoot)
+    }
+  }
+
+  // Transcendental / general nonlinear equations: bracketed bisection/secant + multi-start Newton
+  const deriv = simplify(differentiate(e, x))
   const f = (v: number) => evaluate(e, { [x]: v })
-  const df = (v: number) => evaluate(differentiate(e, x), { [x]: v })
-  const roots: SymExpr[] = []
-  for (let guess = -10; guess <= 10; guess += 0.5) {
+  const df = (v: number) => evaluate(deriv, { [x]: v })
+  const found: number[] = []
+  const addRoot = (val: number) => {
+    if (!Number.isFinite(val)) return
+    const fv = f(val)
+    if (!Number.isFinite(fv) || Math.abs(fv) > 1e-8) return
+    const cleaned = cleanNum(val)
+    if (!found.some(r => Math.abs(r - cleaned) < 1e-6 * Math.max(1, Math.abs(cleaned)))) {
+      found.push(cleaned)
+    }
+  }
+
+  // 1. Scan fine grid on [-20, 20] for sign changes (guaranteed roots via bisection + Newton)
+  const NGRID = 400
+  let prevX = -20
+  let prevF = NaN
+  try { prevF = f(prevX) } catch { prevF = NaN }
+  for (let k = 1; k <= NGRID; k++) {
+    const curX = -20 + (40 * k) / NGRID
+    let curF = NaN
+    try { curF = f(curX) } catch { curF = NaN }
+    if (Number.isFinite(curF) && Math.abs(curF) < 1e-12) addRoot(curX)
+    else if (Number.isFinite(prevF) && Number.isFinite(curF) && prevF * curF < 0) {
+      // Safeguarded bisection + Newton on [prevX, curX]
+      let lo = prevX, hi = curX, flo = prevF
+      let mid = 0.5 * (lo + hi)
+      for (let it = 0; it < 60; it++) {
+        mid = 0.5 * (lo + hi)
+        const fm = f(mid)
+        if (Math.abs(fm) < 1e-14 || Math.abs(hi - lo) < 1e-14) break
+        if (flo * fm <= 0) { hi = mid } else { lo = mid; flo = fm }
+      }
+      addRoot(mid)
+    }
+    prevX = curX
+    prevF = curF
+  }
+
+  // 2. Multi-start Newton for even-multiplicity roots (touching zero without sign change) or wider roots
+  for (const guess of [-100, -50, -25, -10, -5, -2, -1, -0.5, 0, 0.5, 1, 2, 5, 10, 25, 50, 100]) {
     try {
       let xn = guess
-      for (let i = 0; i < 50; i++) {
-        const fx = f(xn), dfx = df(xn)
-        if (Math.abs(dfx) < 1e-14) break
+      for (let i = 0; i < 60; i++) {
+        const fx = f(xn)
+        if (Math.abs(fx) < 1e-12) { addRoot(xn); break }
+        const dfx = df(xn)
+        if (!Number.isFinite(dfx) || Math.abs(dfx) < 1e-14) break
         xn -= fx / dfx
-        if (Math.abs(f(xn)) < 1e-10) {
-          const rounded = Math.round(xn * 1e8) / 1e8
-          if (!roots.some(r => r.kind === 'num' && Math.abs(r.value - rounded) < 1e-6))
-            roots.push(N(rounded))
-          break
-        }
       }
     } catch { }
   }
-  return roots
+
+  found.sort((a, b) => a - b)
+  return found.map(v => N(v)).filter(validRoot)
 }
 
-function extractLinear(e: SymExpr, x: string): { a: number; b: number } | null {
+/**
+ * Extract exact descending numeric polynomial coefficients [c_d, c_{d-1}, ..., c_0]
+ * for a polynomial e(x) of degree d via Taylor derivatives at x = 0.
+ * Returns null if e contains symbolic parameters other than x.
+ */
+function extractExactPolyCoeffs(e: SymExpr, x: string, deg: number): number[] | null {
   try {
-    const b = evaluate(e, { [x]: 0 })
-    const a = evaluate(e, { [x]: 1 }) - b
-    const check = evaluate(e, { [x]: 2 }) - (2 * a + b)
-    if (Math.abs(check) < 1e-10 && Math.abs(a) > 1e-14) return { a, b }
-  } catch { }
-  return null
-}
-
-function extractQuadratic(e: SymExpr, x: string): { a: number; b: number; c: number } | null {
-  try {
-    const c = evaluate(e, { [x]: 0 })
-    const f1 = evaluate(e, { [x]: 1 })
-    const f2 = evaluate(e, { [x]: -1 })
-    const a = (f1 + f2) / 2 - c
-    const b = (f1 - f2) / 2
-    if (Math.abs(a) < 1e-14) return null
-    const check = evaluate(e, { [x]: 2 }) - (4 * a + 2 * b + c)
-    if (Math.abs(check) < 1e-8) return { a, b, c }
-  } catch { }
-  return null
+    const asc = new Array<number>(deg + 1).fill(0)
+    let cur = e
+    let fact = 1
+    for (let k = 0; k <= deg; k++) {
+      if (k > 0) fact *= k
+      const val = evaluate(cur, { [x]: 0 })
+      if (!Number.isFinite(val)) return null
+      asc[k] = val / fact
+      if (k < deg) cur = simplify(differentiate(cur, x))
+    }
+    // Reverse to descending powers [c_deg, ..., c_0]
+    return asc.reverse()
+  } catch {
+    return null
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -732,11 +922,14 @@ reg('symplot', (a, interp) => {
     xs.push(x)
     try { ys.push(evaluate(expr, { [v]: x })) } catch { ys.push(NaN) }
   }
-  // Use the plot system
+  // Use the plot system (respecting active subplot if set)
   const fig = interp.getCurrentFigure()
-  if (!fig.hold) fig.series = []
-  fig.series.push({ type: 'line', x: xs, y: ys, label: exprStr })
-  fig.title = fig.title ?? exprStr
+  const target = fig.activeSubplot !== undefined && fig.subplots && fig.subplots[fig.activeSubplot]
+    ? fig.subplots[fig.activeSubplot]
+    : fig
+  if (!fig.hold) target.series = []
+  target.series.push({ type: 'line', x: xs, y: ys, label: exprStr })
+  target.title = target.title || exprStr
   interp.emitPlot()
   return Value.empty()
 })

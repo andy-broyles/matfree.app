@@ -79,32 +79,39 @@ void registerMathBuiltins(Interpreter& interp) {
     interp.registerBuiltin("imag",  makeElementwise("imag",  [](double) -> double { return 0.0; }));
     interp.registerBuiltin("conj",  makeElementwise("conj",  [](double x) -> double { return x; }));
 
-    // atan2
-    interp.registerBuiltin("atan2", [](const ValueList& args) -> ValuePtr {
-        requireArgs("atan2", args, 2);
-        if (args[0]->isScalar() && args[1]->isScalar()) {
-            return Value::makeScalar(std::atan2(args[0]->scalarDouble(), args[1]->scalarDouble()));
-        }
-        auto& y = args[0]->matrix();
-        auto& x = args[1]->matrix();
-        Matrix result(y.rows(), y.cols());
-        for (size_t i = 0; i < y.numel(); i++)
-            result(i) = std::atan2(y(i), x(i));
-        return Value::makeMatrix(std::move(result));
-    });
+    // Binary elementwise helper with scalar/row/column broadcasting
+    auto makeBinaryBroadcast = [](const std::string& name, double(*fn)(double, double)) {
+        return [name, fn](const ValueList& args) -> ValuePtr {
+            requireArgs(name, args, 2);
+            if (args[0]->isScalar() && args[1]->isScalar()) {
+                return Value::makeScalar(fn(args[0]->scalarDouble(), args[1]->scalarDouble()));
+            }
+            Matrix a = args[0]->isScalar() ? Matrix::scalar(args[0]->scalarDouble()) : args[0]->matrix();
+            Matrix b = args[1]->isScalar() ? Matrix::scalar(args[1]->scalarDouble()) : args[1]->matrix();
+            size_t r = 0, c = 0;
+            Matrix::broadcastCheck(a, b, r, c);
+            Matrix result(r, c);
+            for (size_t i = 0; i < r; i++) {
+                for (size_t j = 0; j < c; j++) {
+                    result(i, j) = fn(a.getWithBroadcast(i, j), b.getWithBroadcast(i, j));
+                }
+            }
+            return Value::makeMatrix(std::move(result));
+        };
+    };
 
-    // mod, rem
-    interp.registerBuiltin("mod", [](const ValueList& args) -> ValuePtr {
-        requireArgs("mod", args, 2);
-        double a = args[0]->scalarDouble(), b = args[1]->scalarDouble();
-        return Value::makeScalar(std::fmod(a, b));
-    });
+    // atan2, mod (floored division), rem (truncated division)
+    interp.registerBuiltin("atan2", makeBinaryBroadcast("atan2", std::atan2));
 
-    interp.registerBuiltin("rem", [](const ValueList& args) -> ValuePtr {
-        requireArgs("rem", args, 2);
-        double a = args[0]->scalarDouble(), b = args[1]->scalarDouble();
-        return Value::makeScalar(std::remainder(a, b));
-    });
+    interp.registerBuiltin("mod", makeBinaryBroadcast("mod", [](double a, double b) -> double {
+        if (b == 0.0) return a;
+        return a - std::floor(a / b) * b;
+    }));
+
+    interp.registerBuiltin("rem", makeBinaryBroadcast("rem", [](double a, double b) -> double {
+        if (b == 0.0) return std::numeric_limits<double>::quiet_NaN();
+        return std::fmod(a, b);
+    }));
 
     // max, min
     interp.registerBuiltin("max", [](const ValueList& args) -> ValuePtr {

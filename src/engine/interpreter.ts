@@ -4,7 +4,7 @@ import { Lexer } from './lexer'
 import { Parser } from './parser'
 import { Expr, Stmt, Program } from './ast'
 import { TokenType } from './token'
-import { Value, Matrix, RuntimeError, FuncHandle, assertAllocSize } from './value'
+import { Value, Matrix, RuntimeError, FuncHandle, assertAllocSize, complexPow } from './value'
 import { COLON, toSubscript, indexValue, assignIndexed, assignBraced, braceValues, type Subscript } from './indexing'
 import { mldivide, matrixPower } from './linalg'
 import type { Debugger } from './debugger'
@@ -113,7 +113,17 @@ export class Interpreter {
 
   emitPlot(): void {
     const fig = this.getCurrentFigure()
-    this.plotCallback({ ...fig, series: [...fig.series] })
+    const clonedSubplots = fig.subplots
+      ? Object.fromEntries(
+          Object.entries(fig.subplots).map(([k, cell]) => [Number(k), { ...cell, series: [...cell.series] }])
+        )
+      : undefined
+    this.plotCallback({
+      ...fig,
+      series: [...fig.series],
+      subplotLayout: fig.subplotLayout ? [...fig.subplotLayout] as [number, number] : undefined,
+      subplots: clonedSubplots,
+    })
   }
 
   private checkDeadline(): void {
@@ -313,11 +323,16 @@ export class Interpreter {
     const m = range.toMatrix()
     // Iterate over columns
     for (let c = 0; c < m.cols; c++) {
-      if (m.rows === 1) this.env.set(stmt.variable, Value.fromScalar(m.get(0, c)))
-      else {
-        const col = new Matrix(m.rows, 1)
-        for (let r = 0; r < m.rows; r++) col.set(r, 0, m.get(r, c))
-        this.env.set(stmt.variable, Value.fromMatrix(col))
+      if (m.rows === 1) {
+        this.env.set(stmt.variable, Value.fromComplex(m.get(0, c), m.getIm(0, c)))
+      } else {
+        const colRe = new Array<number>(m.rows)
+        const colIm = m.imag ? new Array<number>(m.rows) : undefined
+        for (let r = 0; r < m.rows; r++) {
+          colRe[r] = m.get(r, c)
+          if (colIm) colIm[r] = m.getIm(r, c)
+        }
+        this.env.set(stmt.variable, Value.fromMatrix(new Matrix(m.rows, 1, colRe, colIm)))
       }
       try { this.checkDeadline(); this.execBlock(stmt.body) }
       catch (e) {
@@ -350,11 +365,16 @@ export class Interpreter {
     return Value.empty()
   }
 
-  /** A cell case matches when any element matches, the way MATLAB's switch does. */
+  /** A cell case matches when any element matches. */
   private switchMatches(expr: Value, candidate: Value): boolean {
     if (candidate.isCell()) return candidate.cell().data.some(item => !!item && this.switchMatches(expr, item))
     if (expr.isString() && candidate.isString()) return expr.string() === candidate.string()
     if (expr.isString() || candidate.isString()) return false
+    if (expr.isMatrix() && candidate.isMatrix()) {
+      const a = expr.matrix(), b = candidate.matrix()
+      if (!a.isScalar() || !b.isScalar()) return false
+      return a.data[0] === b.data[0] && a.getIm(0, 0) === b.getIm(0, 0)
+    }
     return expr.toScalar() === candidate.toScalar()
   }
 
@@ -423,9 +443,21 @@ export class Interpreter {
       case TokenType.NOT: {
         if (!val.isMatrix()) return Value.fromLogical(!val.toBool())
         const m = val.matrix()
-        return Value.fromMatrix(Matrix.logicalFrom(m.rows, m.cols, m.data.map(v => v === 0 ? 1 : 0)))
+        const im = m.imag
+        return Value.fromMatrix(Matrix.logicalFrom(m.rows, m.cols, m.data.map((v, i) => (v === 0 && (!im || im[i] === 0)) ? 1 : 0)))
       }
-      case TokenType.TRANSPOSE: case TokenType.DOT_TRANSPOSE: {
+      case TokenType.TRANSPOSE: {
+        if (val.isString()) {
+          const codes = [...val.string()].map(ch => ch.charCodeAt(0))
+          const m = new Matrix(codes.length, codes.length ? 1 : 0, codes)
+          m.chars = true
+          return Value.fromMatrix(m)
+        }
+        const transposed = val.toMatrix().ctranspose()
+        if (val.isMatrix() && val.matrix().chars) transposed.chars = true
+        return Value.fromMatrix(transposed)
+      }
+      case TokenType.DOT_TRANSPOSE: {
         if (val.isString()) {
           const codes = [...val.string()].map(ch => ch.charCodeAt(0))
           const m = new Matrix(codes.length, codes.length ? 1 : 0, codes)
@@ -472,36 +504,36 @@ export class Interpreter {
           if (lm.imag || rm.imag) return Value.fromMatrix(lm.elementDiv(rm))
           return Value.fromMatrix(lm.scalarOp(rm.scalarValue(), '/'))
         }
-        return this.divideMatrices(rm.transpose(), lm.transpose(), true)
+        return this.divideMatrices(rm.ctranspose(), lm.ctranspose(), true)
       case TokenType.BACKSLASH:
+        if (lm.isScalar()) {
+          if (lm.imag || rm.imag) return Value.fromMatrix(rm.elementDiv(lm))
+          return Value.fromMatrix(rm.scalarOp(lm.scalarValue(), '/'))
+        }
         return this.divideMatrices(lm, rm, false)
       case TokenType.CARET:
         if (!rm.isScalar()) throw new RuntimeError('Matrix power requires scalar exponent')
         {
-          const n = rm.scalarValue()
+          const nr = rm.scalarValue(), ni = rm.scalarImag()
           if (lm.isScalar()) {
-            const re = lm.scalarValue(), im = lm.imag ? lm.imag[0] : 0
-            if (!im) return Value.fromScalar(Math.pow(re, n))
-            const mag = Math.hypot(re, im)
-            const ang = Math.atan2(im, re)
-            const magp = Math.pow(mag, n)
-            const angp = ang * n
-            return Value.fromMatrix(new Matrix(1, 1, [magp * Math.cos(angp)], [magp * Math.sin(angp)]))
+            const [pr, pi] = complexPow(lm.scalarValue(), lm.scalarImag(), nr, ni)
+            return Value.fromComplex(pr, pi)
           }
-          if (!Number.isInteger(n)) throw new RuntimeError('Matrix power requires an integer exponent')
-          return Value.fromMatrix(matrixPower(lm, n))
+          if (ni !== 0 || !Number.isInteger(nr)) throw new RuntimeError('Matrix power requires an integer exponent')
+          return Value.fromMatrix(matrixPower(lm, nr))
         }
       case TokenType.DOT_STAR: return Value.fromMatrix(lm.elementMul(rm))
       case TokenType.DOT_SLASH: return Value.fromMatrix(lm.elementDiv(rm))
+      case TokenType.DOT_BACKSLASH: return Value.fromMatrix(rm.elementDiv(lm))
       case TokenType.DOT_CARET: return Value.fromMatrix(lm.elementPow(rm))
-      case TokenType.EQ: return cmpOp(lm, rm, (a, b) => a === b ? 1 : 0)
-      case TokenType.NE: return cmpOp(lm, rm, (a, b) => a !== b ? 1 : 0)
+      case TokenType.EQ: return cmpComplexOp(lm, rm, true)
+      case TokenType.NE: return cmpComplexOp(lm, rm, false)
       case TokenType.LT: return cmpOp(lm, rm, (a, b) => a < b ? 1 : 0)
       case TokenType.GT: return cmpOp(lm, rm, (a, b) => a > b ? 1 : 0)
       case TokenType.LE: return cmpOp(lm, rm, (a, b) => a <= b ? 1 : 0)
       case TokenType.GE: return cmpOp(lm, rm, (a, b) => a >= b ? 1 : 0)
-      case TokenType.AND: return cmpOp(lm, rm, (a, b) => (a !== 0 && b !== 0) ? 1 : 0)
-      case TokenType.OR: return cmpOp(lm, rm, (a, b) => (a !== 0 || b !== 0) ? 1 : 0)
+      case TokenType.AND: return cmpBoolOp(lm, rm, (a, b) => (a && b) ? 1 : 0)
+      case TokenType.OR: return cmpBoolOp(lm, rm, (a, b) => (a || b) ? 1 : 0)
       default: throw new RuntimeError(`Unknown binary op`)
     }
   }
@@ -509,7 +541,7 @@ export class Interpreter {
   private divideMatrices(a: Matrix, b: Matrix, transposeResult: boolean): Value {
     const solved = mldivide(a, b)
     if (solved.warning) this.print('Warning: ' + solved.warning + '\n')
-    return Value.fromMatrix(transposeResult ? solved.x.transpose() : solved.x)
+    return Value.fromMatrix(transposeResult ? solved.x.ctranspose() : solved.x)
   }
 
   private evalMatrixLiteral(expr: Extract<Expr, { kind: 'matrix' }>): Value {
@@ -652,10 +684,35 @@ export class Interpreter {
 }
 
 function cmpOp(a: Matrix, b: Matrix, fn: (x: number, y: number) => number): Value {
-  const rr = Math.max(a.rows, b.rows), cc = Math.max(a.cols, b.cols)
+  const [rr, cc] = a.broadcastDims(b)
   const data = new Array<number>(rr * cc)
   for (let r = 0; r < rr; r++)
     for (let c = 0; c < cc; c++)
       data[r * cc + c] = fn(a.getWithBroadcast(r, c), b.getWithBroadcast(r, c))
+  return Value.fromMatrix(Matrix.logicalFrom(rr, cc, data))
+}
+
+function cmpComplexOp(a: Matrix, b: Matrix, equal: boolean): Value {
+  const [rr, cc] = a.broadcastDims(b)
+  const data = new Array<number>(rr * cc)
+  for (let r = 0; r < rr; r++)
+    for (let c = 0; c < cc; c++) {
+      const ar = a.getWithBroadcast(r, c), br = b.getWithBroadcast(r, c)
+      const ai = a.getImWithBroadcast(r, c), bi = b.getImWithBroadcast(r, c)
+      const same = ar === br && ai === bi
+      data[r * cc + c] = (equal ? same : !same) ? 1 : 0
+    }
+  return Value.fromMatrix(Matrix.logicalFrom(rr, cc, data))
+}
+
+function cmpBoolOp(a: Matrix, b: Matrix, fn: (x: boolean, y: boolean) => number): Value {
+  const [rr, cc] = a.broadcastDims(b)
+  const data = new Array<number>(rr * cc)
+  for (let r = 0; r < rr; r++)
+    for (let c = 0; c < cc; c++) {
+      const nzA = a.getWithBroadcast(r, c) !== 0 || a.getImWithBroadcast(r, c) !== 0
+      const nzB = b.getWithBroadcast(r, c) !== 0 || b.getImWithBroadcast(r, c) !== 0
+      data[r * cc + c] = fn(nzA, nzB)
+    }
   return Value.fromMatrix(Matrix.logicalFrom(rr, cc, data))
 }

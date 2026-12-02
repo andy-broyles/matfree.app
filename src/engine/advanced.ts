@@ -3,6 +3,8 @@
 
 import { Value, Matrix, RuntimeError } from './value'
 import type { Interpreter } from './interpreter'
+import { mldivide, eigDecomp, svdDecomp } from './linalg'
+import { fft1D } from './scientific'
 import { toPython, toJulia } from './transpiler'
 
 type BFn = (args: Value[], interp: Interpreter) => Value
@@ -42,47 +44,98 @@ reg('expm', (a) => {
     N_mat = N_mat.add(term)
     D_mat = k % 2 === 0 ? D_mat.add(term) : D_mat.sub(term)
   }
-  let result = D_mat.inv().mul(N_mat)
+  let result = mldivide(D_mat, N_mat).x
   // Unsquare
   for (let i = 0; i < s; i++) result = result.mul(result)
   return Value.fromMatrix(result)
 })
 
-// Matrix logarithm via inverse scaling and squaring
+// Matrix logarithm via adaptive inverse scaling and squaring
 reg('logm', (a) => {
   const A = mat(a[0])
   if (A.rows !== A.cols) throw new RuntimeError('logm requires square matrix')
   const n = A.rows
+  if (n === 0) return Value.fromMatrix(Matrix.zeros(0, 0))
+  const I = Matrix.eye(n)
   let X = A.clone()
   let s = 0
-  // Repeatedly take sqrt until close to I
-  for (let i = 0; i < 20; i++) { X = sqrtMatrix(X); s++ }
-  // log(X) ≈ (X-I) - (X-I)^2/2 + (X-I)^3/3 - ... for X near I
-  const I = Matrix.eye(n)
+  // Only take square roots while ||X - I||_F > 0.05 to avoid catastrophic cancellation
+  while (s < 24 && X.sub(I).norm() > 0.05) {
+    X = sqrtMatrix(X)
+    s++
+  }
+  // Mercator / Taylor series for log(I + D) with ||D|| <= 0.05 (~25 terms -> < 1e-35 truncation error)
   const D = X.sub(I)
-  let result = Matrix.zeros(n, n), Dk = D.clone()
-  for (let k = 1; k <= 15; k++) {
-    const term = Dk.scalarOp(k % 2 === 1 ? 1/k : -1/k, '*')
+  let result = Matrix.zeros(n, n)
+  let Dk = D.clone()
+  for (let k = 1; k <= 26; k++) {
+    const term = Dk.scalarOp(k % 2 === 1 ? 1 / k : -1 / k, '*')
     result = result.add(term)
+    if (term.norm() <= 1e-16 * Math.max(1, result.norm())) break
     Dk = Dk.mul(D)
   }
   return Value.fromMatrix(result.scalarOp(Math.pow(2, s), '*'))
 })
 
-// Matrix square root via Denman-Beavers iteration
+// Principal matrix square root via scaled Denman-Beavers iteration (with diagonal/eig fallback for singular matrices)
 reg('sqrtm', (a) => Value.fromMatrix(sqrtMatrix(mat(a[0]))))
 
 function sqrtMatrix(A: Matrix): Matrix {
+  if (A.rows !== A.cols) throw new RuntimeError('sqrtm requires square matrix')
   const n = A.rows
-  let Y = A.clone(), Z = Matrix.eye(n)
-  for (let i = 0; i < 30; i++) {
-    const Ynew = Y.add(Z.inv()).scalarOp(0.5, '*')
-    const Znew = Z.add(Y.inv()).scalarOp(0.5, '*')
-    const diff = Ynew.sub(Y).norm()
-    Y = Ynew; Z = Znew
-    if (diff < 1e-14) break
+  if (n === 0) return Matrix.zeros(0, 0)
+  if (n === 1) {
+    const v = A.get(0, 0), im = A.getIm(0, 0)
+    if (im === 0 && v >= 0) return Matrix.scalar(Math.sqrt(v))
+    const r = Math.hypot(v, im)
+    const re = Math.sqrt(0.5 * (r + v))
+    const imag = (im < 0 ? -1 : 1) * Math.sqrt(Math.max(0, 0.5 * (r - v)))
+    return new Matrix(1, 1, [re], [imag])
   }
-  return Y
+
+  // Fast exact path for diagonal matrices (including singular / negative diagonals)
+  let isDiag = true
+  for (let r = 0; r < n && isDiag; r++) {
+    for (let c = 0; c < n; c++) {
+      if (r !== c && (A.get(r, c) !== 0 || A.getIm(r, c) !== 0)) { isDiag = false; break }
+    }
+  }
+  if (isDiag) {
+    const out = Matrix.zeros(n, n)
+    for (let i = 0; i < n; i++) {
+      const s = sqrtMatrix(new Matrix(1, 1, [A.get(i, i)], A.imag ? [A.getIm(i, i)] : undefined))
+      out.set(i, i, s.get(0, 0))
+      if (s.imag) out.setIm(i, i, s.getIm(0, 0))
+    }
+    return out
+  }
+
+  let Y = A.clone(), Z = Matrix.eye(n)
+  try {
+    for (let i = 0; i < 35; i++) {
+      const Yinv = Y.inv()
+      const Zinv = Z.inv()
+      // Fro-norm balancing scale g = sqrt(||Zinv|| * ||Yinv|| / (||Y|| * ||Z||)) accelerates initial steps safely
+      const yn = Y.norm(), zn = Z.norm(), yin = Yinv.norm(), zin = Zinv.norm()
+      let g = 1
+      if (yn > 0 && zn > 0 && Number.isFinite(yin) && Number.isFinite(zin)) {
+        const ratio = (yin * zin) / (yn * zn)
+        if (ratio > 0 && Number.isFinite(ratio)) g = Math.pow(ratio, 0.25)
+      }
+      if (!Number.isFinite(g) || g <= 0 || Math.abs(g - 1) < 1e-2) g = 1
+      const Ynew = Y.scalarOp(g, '*').add(Zinv.scalarOp(1 / g, '*')).scalarOp(0.5, '*')
+      const Znew = Z.scalarOp(g, '*').add(Yinv.scalarOp(1 / g, '*')).scalarOp(0.5, '*')
+      const diff = Ynew.sub(Y).norm()
+      Y = Ynew; Z = Znew
+      if (diff <= 1e-14 * Math.max(1, Y.norm())) break
+    }
+    return Y
+  } catch {
+    // Singular or near-singular fallback via eigendecomposition A = V * D * V^{-1} -> V * sqrt(D) * V^{-1}
+    const { V, D } = eigDecomp(A, true)
+    const sqrtD = sqrtMatrix(D)
+    return mldivide(V.transpose(), sqrtD.transpose().mul(V.transpose())).x.transpose()
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -91,175 +144,191 @@ function sqrtMatrix(A: Matrix): Matrix {
 
 // Full eigenvalue decomposition returning [V, D] where A*V = V*D
 reg('eig_full', (a) => {
-  const A = mat(a[0]), n = A.rows
-  if (n !== A.cols) throw new RuntimeError('eig requires square matrix')
-  // QR algorithm for eigenvalues
-  let T = A.clone()
-  let Q_total = Matrix.eye(n)
-  for (let iter = 0; iter < 200; iter++) {
-    const { Q, R } = qrDecomp(T)
-    T = R.mul(Q)
-    Q_total = Q_total.mul(Q)
-    // Check convergence
-    let offDiag = 0
-    for (let i = 1; i < n; i++) for (let j = 0; j < i; j++) offDiag += Math.abs(T.get(i, j))
-    if (offDiag < 1e-12) break
-  }
-  const D = Matrix.zeros(n, n)
-  for (let i = 0; i < n; i++) D.set(i, i, T.get(i, i))
-  return Value.fromCell({ rows: 1, cols: 2, data: [Value.fromMatrix(Q_total), Value.fromMatrix(D)] })
+  const A = mat(a[0])
+  const { V, D } = eigDecomp(A, true)
+  return Value.fromCell({ rows: 1, cols: 2, data: [Value.fromMatrix(V), Value.fromMatrix(D)] })
 })
 
 // Full SVD: [U, S, V] = svd_full(A)
 reg('svd_full', (a) => {
-  const A = mat(a[0]), m = A.rows, n = A.cols
-  const AtA = A.transpose().mul(A)
-  const AAt = A.mul(A.transpose())
-  // Eigendecompose AtA for V and singular values
-  let T = AtA.clone(), V = Matrix.eye(n)
-  for (let iter = 0; iter < 200; iter++) {
-    const { Q, R } = qrDecomp(T); T = R.mul(Q); V = V.mul(Q)
-    let off = 0; for (let i = 1; i < n; i++) for (let j = 0; j < i; j++) off += Math.abs(T.get(i, j))
-    if (off < 1e-12) break
-  }
-  const raw: number[] = []
-  for (let i = 0; i < n; i++) raw.push(Math.sqrt(Math.max(0, T.get(i, i))))
-  // Sort indices by descending singular value (all n, incl trailing zeros when m < n)
-  const idx = raw.map((v, i) => i).sort((a, b) => raw[b] - raw[a])
-  const k = Math.min(m, n)
-  const S = Matrix.zeros(m, n)
-  const Vsorted = Matrix.zeros(n, n)
-  for (let j = 0; j < n; j++) {
-    const s = (j < k ? raw[idx[j]] : 0)
-    if (j < m) S.set(j, j, s)
-    const vcol = j < k ? idx[j] : j // fallback identity for trailing; recon ignores zero-S cols
-    for (let i = 0; i < n; i++) Vsorted.set(i, j, V.get(i, vcol))
-  }
-  // U = A * V * S^-1
-  const U = Matrix.zeros(m, m)
-  for (let j = 0; j < k; j++) {
-    const sj = raw[idx[j]]
-    if (sj > 1e-14) {
-      const col = new Matrix(n, 1)
-      for (let i = 0; i < n; i++) col.set(i, 0, Vsorted.get(i, j))
-      const u = A.mul(col).scalarOp(1 / sj, '*')
-      for (let i = 0; i < m; i++) U.set(i, j, u.get(i, 0))
-    }
-  }
-  return Value.fromCell({ rows: 1, cols: 3, data: [Value.fromMatrix(U), Value.fromMatrix(S), Value.fromMatrix(Vsorted)] })
+  const A = mat(a[0])
+  const { U, S, V } = svdDecomp(A)
+  return Value.fromCell({ rows: 1, cols: 3, data: [Value.fromMatrix(U), Value.fromMatrix(S), Value.fromMatrix(V)] })
 })
 
-// Null space
+// Orthonormal basis for the null space of A via SVD
 reg('null_space', (a) => {
   const A = mat(a[0])
-  // Use SVD to find null space
-  const AtA = A.transpose().mul(A)
   const n = A.cols
-  let T = AtA.clone(), V = Matrix.eye(n)
-  for (let iter = 0; iter < 100; iter++) {
-    const { Q, R } = qrDecomp(T); T = R.mul(Q); V = V.mul(Q)
-  }
-  // Find columns corresponding to zero singular values
-  const result: number[][] = []
+  if (n === 0) return Value.fromMatrix(Matrix.zeros(0, 0))
+  const { V, s } = svdDecomp(A)
+  const maxS = s[0] ?? 0
+  const tol = Math.max(A.rows, A.cols) * 2.220446049250313e-16 * Math.max(1, maxS)
+  const nullCols: number[] = []
   for (let j = 0; j < n; j++) {
-    if (Math.abs(T.get(j, j)) < 1e-10) {
-      const col: number[] = []
-      for (let i = 0; i < n; i++) col.push(V.get(i, j))
-      result.push(col)
-    }
+    const sj = j < s.length ? s[j] : 0
+    if (sj <= tol) nullCols.push(j)
   }
-  if (result.length === 0) return Value.fromMatrix(Matrix.zeros(n, 0))
-  const m = new Matrix(n, result.length)
-  for (let j = 0; j < result.length; j++) for (let i = 0; i < n; i++) m.set(i, j, result[j][i])
-  return Value.fromMatrix(m)
+  if (nullCols.length === 0) return Value.fromMatrix(Matrix.zeros(n, 0))
+  const Z = new Matrix(n, nullCols.length)
+  for (let c = 0; c < nullCols.length; c++) {
+    const colIdx = nullCols[c]
+    for (let r = 0; r < n; r++) Z.set(r, c, V.get(r, colIdx))
+  }
+  return Value.fromMatrix(Z)
 })
-
-function qrDecomp(A: Matrix): { Q: Matrix; R: Matrix } {
-  const n = A.rows, m = A.cols
-  const Q = Matrix.zeros(n, n), R = Matrix.zeros(n, m)
-  const Ac = A.clone()
-  for (let j = 0; j < Math.min(n, m); j++) {
-    const v = new Array(n)
-    for (let i = 0; i < n; i++) v[i] = Ac.get(i, j)
-    for (let k = 0; k < j; k++) {
-      let dot = 0; for (let i = 0; i < n; i++) dot += Q.get(i, k) * v[i]
-      R.set(k, j, dot); for (let i = 0; i < n; i++) v[i] -= dot * Q.get(i, k)
-    }
-    let norm = 0; for (let i = 0; i < n; i++) norm += v[i] * v[i]; norm = Math.sqrt(norm)
-    R.set(j, j, norm)
-    if (norm > 1e-14) for (let i = 0; i < n; i++) Q.set(i, j, v[i] / norm)
-  }
-  return { Q, R }
-}
 
 // ═══════════════════════════════════════════════════════════════
 // SIGNAL PROCESSING - Window Functions
 // ═══════════════════════════════════════════════════════════════
 
 reg('hamming', (a) => {
-  const n = num(a[0])
-  const w = new Array(n)
-  for (let i = 0; i < n; i++) w[i] = 0.54 - 0.46 * Math.cos(2 * Math.PI * i / (n - 1))
+  const n = Math.floor(num(a[0]))
+  if (n <= 0) return Value.fromMatrix(Matrix.zeros(0, 1))
+  if (n === 1) return Value.fromScalar(1)
+  const w = new Array<number>(n)
+  for (let i = 0; i < n; i++) w[i] = 0.54 - 0.46 * Math.cos((2 * Math.PI * i) / (n - 1))
   return Value.fromMatrix(new Matrix(n, 1, w))
 })
 
 reg('hanning', (a) => {
-  const n = num(a[0])
-  const w = new Array(n)
-  for (let i = 0; i < n; i++) w[i] = 0.5 * (1 - Math.cos(2 * Math.PI * i / (n - 1)))
+  const n = Math.floor(num(a[0]))
+  if (n <= 0) return Value.fromMatrix(Matrix.zeros(0, 1))
+  if (n === 1) return Value.fromScalar(1)
+  const w = new Array<number>(n)
+  for (let i = 0; i < n; i++) w[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (n - 1)))
   return Value.fromMatrix(new Matrix(n, 1, w))
 })
 
 reg('blackman', (a) => {
-  const n = num(a[0])
-  const w = new Array(n)
-  for (let i = 0; i < n; i++) w[i] = 0.42 - 0.5 * Math.cos(2 * Math.PI * i / (n - 1)) + 0.08 * Math.cos(4 * Math.PI * i / (n - 1))
+  const n = Math.floor(num(a[0]))
+  if (n <= 0) return Value.fromMatrix(Matrix.zeros(0, 1))
+  if (n === 1) return Value.fromScalar(1)
+  const w = new Array<number>(n)
+  for (let i = 0; i < n; i++) w[i] = 0.42 - 0.5 * Math.cos((2 * Math.PI * i) / (n - 1)) + 0.08 * Math.cos((4 * Math.PI * i) / (n - 1))
   return Value.fromMatrix(new Matrix(n, 1, w))
 })
 
 reg('kaiser', (a) => {
-  const n = num(a[0]), beta = a.length > 1 ? num(a[1]) : 5
-  const w = new Array(n)
+  const n = Math.floor(num(a[0])), beta = a.length > 1 ? num(a[1]) : 5
+  if (n <= 0) return Value.fromMatrix(Matrix.zeros(0, 1))
+  if (n === 1) return Value.fromScalar(1)
+  const w = new Array<number>(n)
   const i0b = besselI0(beta)
   for (let i = 0; i < n; i++) {
-    const t = 2 * i / (n - 1) - 1
-    w[i] = besselI0(beta * Math.sqrt(1 - t * t)) / i0b
+    const t = (2 * i) / (n - 1) - 1
+    w[i] = besselI0(beta * Math.sqrt(Math.max(0, 1 - t * t))) / i0b
   }
   return Value.fromMatrix(new Matrix(n, 1, w))
 })
 
 reg('bartlett', (a) => {
-  const n = num(a[0])
-  const w = new Array(n)
-  for (let i = 0; i < n; i++) w[i] = 1 - Math.abs(2 * i / (n - 1) - 1)
+  const n = Math.floor(num(a[0]))
+  if (n <= 0) return Value.fromMatrix(Matrix.zeros(0, 1))
+  if (n === 1) return Value.fromScalar(1)
+  const w = new Array<number>(n)
+  for (let i = 0; i < n; i++) w[i] = 1 - Math.abs((2 * i) / (n - 1) - 1)
   return Value.fromMatrix(new Matrix(n, 1, w))
 })
 
 function besselI0(x: number): number {
+  const ax = Math.abs(x)
+  if (ax <= 50) {
+    let sum = 1, term = 1
+    const x24 = 0.25 * ax * ax
+    for (let k = 1; k <= 200; k++) {
+      term *= x24 / (k * k)
+      sum += term
+      if (term <= 1e-16 * sum) break
+    }
+    return sum
+  }
   let sum = 1, term = 1
-  for (let k = 1; k <= 25; k++) { term *= (x / (2 * k)) * (x / (2 * k)); sum += term }
-  return sum
+  for (let k = 1; k <= 30; k++) {
+    const next = (term * (2 * k - 1) * (2 * k - 1)) / (8 * k * ax)
+    if (next > term && k > 2) break
+    term = next
+    sum += term
+    if (term < 1e-16) break
+  }
+  return (Math.exp(ax) / Math.sqrt(2 * Math.PI * ax)) * sum
 }
 
-// Power spectral density
+// Welch's power spectral density estimate (one-sided PSD normalized by window energy U = sum(w^2))
 reg('pwelch', (a, interp) => {
   const x = mat(a[0]).data
-  const nfft = a.length > 1 ? num(a[1]) : Math.min(256, x.length)
-  const w = new Array(nfft)
-  for (let i = 0; i < nfft; i++) w[i] = 0.54 - 0.46 * Math.cos(2 * Math.PI * i / (nfft - 1)) // Hamming
-  // Welch's method with 50% overlap
-  const hop = Math.floor(nfft / 2)
-  const psd = new Array(Math.floor(nfft / 2) + 1).fill(0)
+  if (x.length === 0) throw new RuntimeError('pwelch: input signal must be non-empty')
+
+  let win: number[]
+  let segLen: number
+  if (a.length >= 2 && !a[1].isEmpty()) {
+    const m1 = mat(a[1])
+    if (m1.numel() > 1) {
+      win = [...m1.data]
+      segLen = win.length
+    } else {
+      segLen = Math.max(1, Math.min(x.length, Math.floor(m1.data[0])))
+      win = segLen === 1
+        ? [1]
+        : Array.from({ length: segLen }, (_, i) => 0.54 - 0.46 * Math.cos((2 * Math.PI * i) / (segLen - 1)))
+    }
+  } else {
+    segLen = Math.min(256, x.length)
+    win = segLen === 1
+      ? [1]
+      : Array.from({ length: segLen }, (_, i) => 0.54 - 0.46 * Math.cos((2 * Math.PI * i) / (segLen - 1)))
+  }
+
+  // Clamp window if longer than signal
+  if (segLen > x.length) {
+    segLen = x.length
+    win = win.slice(0, segLen)
+  }
+
+  const noverlap = (a.length >= 3 && !a[2].isEmpty())
+    ? Math.min(segLen - 1, Math.max(0, Math.floor(num(a[2]))))
+    : Math.floor(segLen / 2)
+  const hop = Math.max(1, segLen - noverlap)
+
+  let defaultNfft = 256
+  while (defaultNfft < segLen) defaultNfft <<= 1
+  const nfft = (a.length >= 4 && !a[3].isEmpty()) ? Math.max(segLen, Math.floor(num(a[3]))) : Math.max(256, defaultNfft)
+  const hasFs = a.length >= 5 && !a[4].isEmpty()
+  const fs = hasFs ? num(a[4]) : 2 * Math.PI
+
+  // Window energy U = sum_{n=0}^{L-1} w[n]^2 ensures Parseval's identity holds!
+  let U = 0
+  for (let i = 0; i < segLen; i++) U += win[i] * win[i]
+  if (U === 0) U = 1
+
+  const nBins = Math.floor(nfft / 2) + 1
+  const psd = new Array<number>(nBins).fill(0)
   let nseg = 0
-  for (let start = 0; start + nfft <= x.length; start += hop) {
-    const seg = x.slice(start, start + nfft).map((v, i) => v * w[i])
-    const re = [...seg], im = new Array(nfft).fill(0)
-    const [fR, fI] = fftDirect(re, im)
-    for (let i = 0; i <= nfft / 2; i++) psd[i] += (fR[i] * fR[i] + fI[i] * fI[i]) / nfft
+
+  for (let start = 0; start + segLen <= x.length; start += hop) {
+    const re = new Array<number>(nfft).fill(0)
+    const im = new Array<number>(nfft).fill(0)
+    for (let i = 0; i < segLen; i++) re[i] = x[start + i] * win[i]
+    const [fR, fI] = fft1D(re, im)
+    for (let k = 0; k < nBins; k++) {
+      psd[k] += fR[k] * fR[k] + fI[k] * fI[k]
+    }
     nseg++
   }
-  for (let i = 0; i < psd.length; i++) psd[i] = 10 * Math.log10(psd[i] / nseg + 1e-30)
-  return Value.fromMatrix(new Matrix(1, psd.length, psd))
+
+  const scale = 1 / (nseg * fs * U)
+  const hasNyquist = nfft % 2 === 0
+  for (let k = 0; k < nBins; k++) {
+    const oneSidedFactor = (k === 0 || (hasNyquist && k === nBins - 1)) ? 1 : 2
+    psd[k] *= oneSidedFactor * scale
+  }
+
+  const pMat = new Matrix(nBins, 1, psd)
+  if (interp.getNargout() >= 2) {
+    const freqs = Array.from({ length: nBins }, (_, k) => (k * fs) / nfft)
+    return Value.fromCell({ rows: 1, cols: 2, data: [Value.fromMatrix(pMat), Value.fromMatrix(new Matrix(nBins, 1, freqs))] })
+  }
+  return Value.fromMatrix(pMat)
 })
 
 // Cross-correlation
@@ -276,33 +345,6 @@ reg('xcorr', (a) => {
   }
   return Value.fromMatrix(new Matrix(1, len, result))
 })
-
-function fftDirect(re: number[], im: number[]): [number[], number[]] {
-  const n = re.length
-  if (n <= 1) return [re, im]
-  if (n & (n - 1)) {
-    const outRe = new Array(n).fill(0), outIm = new Array(n).fill(0)
-    for (let k = 0; k < n; k++) {
-      for (let j = 0; j < n; j++) {
-        const angle = -2 * Math.PI * k * j / n
-        outRe[k] += re[j] * Math.cos(angle) - im[j] * Math.sin(angle)
-        outIm[k] += re[j] * Math.sin(angle) + im[j] * Math.cos(angle)
-      }
-    }
-    return [outRe, outIm]
-  }
-  const eR: number[] = [], eI: number[] = [], oR: number[] = [], oI: number[] = []
-  for (let i = 0; i < n; i += 2) { eR.push(re[i]); eI.push(im[i]); oR.push(re[i + 1]); oI.push(im[i + 1]) }
-  const [ER, EI] = fftDirect(eR, eI), [OR, OI] = fftDirect(oR, oI)
-  const outRe = new Array(n), outIm = new Array(n)
-  for (let k = 0; k < n / 2; k++) {
-    const a = -2 * Math.PI * k / n, wR = Math.cos(a), wI = Math.sin(a)
-    const tR = wR * OR[k] - wI * OI[k], tI = wR * OI[k] + wI * OR[k]
-    outRe[k] = ER[k] + tR; outIm[k] = EI[k] + tI
-    outRe[k + n / 2] = ER[k] - tR; outIm[k + n / 2] = EI[k] - tI
-  }
-  return [outRe, outIm]
-}
 
 // ═══════════════════════════════════════════════════════════════
 // AUDIO SYNTHESIS (Web Audio API)
@@ -389,13 +431,16 @@ reg('regexprep', (a) => {
 // ═══════════════════════════════════════════════════════════════
 
 reg('subplot', (a, interp) => {
-  const rows = num(a[0]), cols = num(a[1]), idx = num(a[2])
+  const rows = Math.max(1, Math.round(num(a[0])))
+  const cols = Math.max(1, Math.round(num(a[1])))
+  const idx = Math.round(num(a[2]))
+  if (idx < 1 || idx > rows * cols) throw new RuntimeError(`subplot: index ${idx} out of range 1..${rows * cols}`)
   const fig = interp.getCurrentFigure()
-  if (!(fig as any).__subplots) (fig as any).__subplots = {}
-  ;(fig as any).__subplotLayout = [rows, cols]
-  ;(fig as any).__activeSubplot = idx
-  // Each subplot gets its own series array
-  if (!(fig as any).__subplots[idx]) (fig as any).__subplots[idx] = { series: [], title: '', xlabel: '', ylabel: '' }
+  if (!fig.subplots) fig.subplots = {}
+  fig.subplotLayout = [rows, cols]
+  fig.activeSubplot = idx
+  if (!fig.subplots[idx]) fig.subplots[idx] = { series: [], title: '', xlabel: '', ylabel: '' }
+  interp.emitPlot()
   return Value.empty()
 })
 
@@ -435,11 +480,31 @@ reg('pause', (a) => {
 // ADDITIONAL MATH
 // ═══════════════════════════════════════════════════════════════
 
+function broadcastPair(v1: Value, v2: Value, fn: (x: number, y: number) => number): Value {
+  const m1 = mat(v1), m2 = mat(v2)
+  if (m1.isScalar() && m2.isScalar()) return Value.fromScalar(fn(m1.data[0], m2.data[0]))
+  const rOk = m1.rows === m2.rows || m1.rows === 1 || m2.rows === 1
+  const cOk = m1.cols === m2.cols || m1.cols === 1 || m2.cols === 1
+  if (!rOk || !cOk) throw new RuntimeError(`Matrix dimensions must agree (${m1.rows}x${m1.cols} vs ${m2.rows}x${m2.cols})`)
+  const rows = Math.max(m1.rows, m2.rows), cols = Math.max(m1.cols, m2.cols)
+  const out = new Matrix(rows, cols)
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      out.set(r, c, fn(m1.getWithBroadcast(r, c), m2.getWithBroadcast(r, c)))
+    }
+  }
+  return Value.fromMatrix(out)
+}
+
 reg('deg2rad', (a) => Value.fromMatrix(new Matrix(mat(a[0]).rows, mat(a[0]).cols, mat(a[0]).data.map(v => v * Math.PI / 180))))
 reg('rad2deg', (a) => Value.fromMatrix(new Matrix(mat(a[0]).rows, mat(a[0]).cols, mat(a[0]).data.map(v => v * 180 / Math.PI))))
-reg('hypot', (a) => Value.fromScalar(Math.hypot(num(a[0]), num(a[1]))))
-reg('gcd', (a) => Value.fromScalar(gcd(Math.round(num(a[0])), Math.round(num(a[1])))))
-reg('lcm', (a) => { const aa = Math.round(num(a[0])), bb = Math.round(num(a[1])); return Value.fromScalar(Math.abs(aa * bb) / gcd(aa, bb)) })
+reg('hypot', (a) => broadcastPair(a[0], a[1], Math.hypot))
+reg('gcd', (a) => broadcastPair(a[0], a[1], (x, y) => gcd(Math.round(x), Math.round(y))))
+reg('lcm', (a) => broadcastPair(a[0], a[1], (x, y) => {
+  const aa = Math.round(x), bb = Math.round(y)
+  if (aa === 0 || bb === 0) return 0
+  return Math.abs(aa * bb) / gcd(aa, bb)
+}))
 reg('nchoosek', (a) => {
   const n = Math.round(num(a[0])), k = Math.round(num(a[1]))
   let result = 1; for (let i = 0; i < k; i++) result = result * (n - i) / (i + 1)
@@ -486,27 +551,76 @@ reg('clock', () => {
 })
 
 // ═══════════════════════════════════════════════════════════════
-// 3D PLOTS
+// 3D & CONTOUR PLOTS
 // ═══════════════════════════════════════════════════════════════
 
+function resolveSurfaceArgs(a: Value[]): { X: number[][]; Y: number[][]; Z: number[][]; levels?: number } {
+  if (a.length === 0) throw new RuntimeError('Missing surface/contour matrix argument')
+  if (a.length === 1 || (a.length === 2 && a[1].isMatrix() && a[1].matrix().isScalar())) {
+    const Z = mat(a[0])
+    if (Z.rows < 2 || Z.cols < 2) throw new RuntimeError('Surface/contour requires at least a 2x2 matrix')
+    const levels = a.length === 2 ? Math.max(2, Math.round(a[1].toScalar())) : undefined
+    const Xg: number[][] = [], Yg: number[][] = [], Zg: number[][] = []
+    for (let r = 0; r < Z.rows; r++) {
+      const xr: number[] = [], yr: number[] = [], zr: number[] = []
+      for (let c = 0; c < Z.cols; c++) {
+        xr.push(c + 1)
+        yr.push(r + 1)
+        zr.push(Z.get(r, c))
+      }
+      Xg.push(xr); Yg.push(yr); Zg.push(zr)
+    }
+    return { X: Xg, Y: Yg, Z: Zg, levels }
+  }
+  if (a.length < 3) throw new RuntimeError('Expected (Z) or (X, Y, Z) arguments')
+  const rawX = mat(a[0]), rawY = mat(a[1]), Z = mat(a[2])
+  if (Z.rows < 2 || Z.cols < 2) throw new RuntimeError('Surface/contour requires at least a 2x2 Z matrix')
+  const levels = a.length >= 4 && a[3].isMatrix() && a[3].matrix().isScalar()
+    ? Math.max(2, Math.round(a[3].toScalar()))
+    : undefined
+  // Support 1D coordinate vectors x (length cols) and y (length rows) as well as full 2D meshgrids
+  const isVecX = rawX.rows === 1 || rawX.cols === 1
+  const isVecY = rawY.rows === 1 || rawY.cols === 1
+  if (isVecX && isVecY && rawX.numel() === Z.cols && rawY.numel() === Z.rows) {
+    const Xg: number[][] = [], Yg: number[][] = [], Zg: number[][] = []
+    for (let r = 0; r < Z.rows; r++) {
+      const xr: number[] = [], yr: number[] = [], zr: number[] = []
+      for (let c = 0; c < Z.cols; c++) {
+        xr.push(rawX.data[c])
+        yr.push(rawY.data[r])
+        zr.push(Z.get(r, c))
+      }
+      Xg.push(xr); Yg.push(yr); Zg.push(zr)
+    }
+    return { X: Xg, Y: Yg, Z: Zg, levels }
+  }
+  if (rawX.rows !== Z.rows || rawX.cols !== Z.cols || rawY.rows !== Z.rows || rawY.cols !== Z.cols) {
+    throw new RuntimeError('X, Y, and Z dimensions must agree')
+  }
+  return { ...build3DGrid(rawX, rawY, Z), levels }
+}
+
 reg('surf', (a, interp) => {
-  const X = mat(a[0]), Y = mat(a[1]), Z = mat(a[2])
-  const data = build3DGrid(X, Y, Z)
+  const data = resolveSurfaceArgs(a)
   interp.print(`__plot3d:${JSON.stringify({ type: 'surf', ...data, title: 'Surface Plot' })}\n`)
   return Value.empty()
 })
 
 reg('mesh', (a, interp) => {
-  const X = mat(a[0]), Y = mat(a[1]), Z = mat(a[2])
-  const data = build3DGrid(X, Y, Z)
+  const data = resolveSurfaceArgs(a)
   interp.print(`__plot3d:${JSON.stringify({ type: 'mesh', ...data, title: 'Mesh Plot' })}\n`)
   return Value.empty()
 })
 
 reg('contour', (a, interp) => {
-  const X = mat(a[0]), Y = mat(a[1]), Z = mat(a[2])
-  const data = build3DGrid(X, Y, Z)
+  const data = resolveSurfaceArgs(a)
   interp.print(`__plot3d:${JSON.stringify({ type: 'contour', ...data, title: 'Contour Plot' })}\n`)
+  return Value.empty()
+})
+
+reg('contourf', (a, interp) => {
+  const data = resolveSurfaceArgs(a)
+  interp.print(`__plot3d:${JSON.stringify({ type: 'contourf', ...data, title: 'Filled Contour Plot' })}\n`)
   return Value.empty()
 })
 

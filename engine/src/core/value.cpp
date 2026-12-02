@@ -356,7 +356,12 @@ Matrix Matrix::reshape(size_t newRows, size_t newCols) const {
             std::to_string(cols_) + " to " + std::to_string(newRows) + "x" +
             std::to_string(newCols));
     }
-    return Matrix(newRows, newCols, data_);
+    // Preserve column-major element order across reshape
+    Matrix result(newRows, newCols);
+    for (size_t k = 0; k < numel(); k++) {
+        result(k % newRows, k / newRows) = (*this)(k % rows_, k / rows_);
+    }
+    return result;
 }
 
 Matrix Matrix::horzcat(const std::vector<Matrix>& matrices) {

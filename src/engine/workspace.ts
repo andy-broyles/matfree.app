@@ -46,12 +46,23 @@ export function summarizeValue(name: string, v: Value): VarSummary {
   if (v.isMatrix()) {
     const m = v.matrix()
     const n = m.data.length
-    const el = (k: number) => (m.imag ? fmtComplex(m.data[k], m.imag[k]) : fmtShort(m.data[k]))
+    if (m.chars) {
+      const s = String.fromCharCode(...m.data)
+      return { name, typeLabel: 'char', size: `${m.rows}x${m.cols}`, preview: `'${s.length > 20 ? s.slice(0, 20) + '...' : s}'` }
+    }
+    const typeLabel = m.logical ? 'logical' : 'double'
+    const fmtEl = (k: number) => {
+      if (m.logical) return m.data[k] !== 0 ? 'true' : 'false'
+      return m.imag ? fmtComplex(m.data[k], m.imag[k]) : fmtShort(m.data[k])
+    }
     let preview: string
-    if (m.isScalar()) preview = m.imag ? fmtComplex(m.data[0], m.imag[0]) : String(m.data[0])
-    else if (n <= 6) preview = `[${Array.from({ length: n }, (_, k) => el(k)).join(', ')}]`
-    else preview = `[${Array.from({ length: 4 }, (_, k) => el(k)).join(', ')}, ...]`
-    return { name, typeLabel: 'double', size: `${m.rows}x${m.cols}`, preview }
+    if (m.isScalar()) {
+      preview = m.logical
+        ? (m.data[0] !== 0 ? 'true' : 'false')
+        : (m.imag ? fmtComplex(m.data[0], m.imag[0]) : String(m.data[0]))
+    } else if (n <= 6) preview = `[${Array.from({ length: n }, (_, k) => fmtEl(k)).join(', ')}]`
+    else preview = `[${Array.from({ length: 4 }, (_, k) => fmtEl(k)).join(', ')}, ...]`
+    return { name, typeLabel, size: `${m.rows}x${m.cols}`, preview }
   }
   if (v.isString()) {
     const raw = v.string()
@@ -85,7 +96,7 @@ export function summarizeWorkspace(env: Environment): VarSummary[] {
 }
 
 export type SerializedValue =
-  | { t: 'matrix'; rows: number; cols: number; re: Float64Array; im?: Float64Array }
+  | { t: 'matrix'; rows: number; cols: number; re: Float64Array; im?: Float64Array; logical?: boolean; chars?: boolean }
   | { t: 'string'; value: string }
   | { t: 'cell'; rows: number; cols: number; items: SerializedValue[] }
   | { t: 'struct'; fields: [string, SerializedValue][] }
@@ -148,10 +159,13 @@ export function snapshotWorkspace(
       count(m.data.length + (m.imag?.length ?? 0))
       const re = Float64Array.from(m.data)
       transfer.push(re.buffer)
-      if (!m.imag) return { t: 'matrix', rows: m.rows, cols: m.cols, re }
+      const flags: { logical?: boolean; chars?: boolean } = {}
+      if (m.logical) flags.logical = true
+      if (m.chars) flags.chars = true
+      if (!m.imag) return { t: 'matrix', rows: m.rows, cols: m.cols, re, ...flags }
       const im = Float64Array.from(m.imag)
       transfer.push(im.buffer)
-      return { t: 'matrix', rows: m.rows, cols: m.cols, re, im }
+      return { t: 'matrix', rows: m.rows, cols: m.cols, re, im, ...flags }
     }
     if (v.isString()) {
       count(Math.ceil(v.string().length / 8))
@@ -195,7 +209,12 @@ export function restoreWorkspace(interp: Interpreter, snap: WorkspaceSnapshot): 
 
   const de = (s: SerializedValue): Value => {
     switch (s.t) {
-      case 'matrix': return Value.fromMatrix(new Matrix(s.rows, s.cols, Array.from(s.re), s.im ? Array.from(s.im) : undefined))
+      case 'matrix': {
+        const m = new Matrix(s.rows, s.cols, Array.from(s.re), s.im ? Array.from(s.im) : undefined)
+        if (s.logical) m.logical = true
+        if (s.chars) m.chars = true
+        return Value.fromMatrix(m)
+      }
       case 'string': return Value.fromString(s.value)
       case 'cell': return Value.fromCell({ rows: s.rows, cols: s.cols, data: s.items.map(de) })
       case 'struct': {

@@ -87,6 +87,8 @@
 .dropOverlay { position: absolute; inset: 0; background: rgba(99, 102, 241, 0.15); border: 2px dashed var(--accent); border-radius: 8px; display: flex; align-items: center; justify-content: center; z-index: 50; font-size: 18px; font-weight: 600; color: var(--accent-light); pointer-events: none; }
 
 .examplesToggle { display: none; }
+.srOnly { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.noscriptBanner { padding: 16px 20px; background: var(--bg-elevated); border-bottom: 1px solid var(--border); color: var(--text-muted); font-size: 13px; line-height: 1.6; }
 
 /* Responsive */
 @media (max-width: 900px) {
